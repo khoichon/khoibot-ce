@@ -1,8 +1,12 @@
 const { execFile } = require("child_process");
+const fs = require("fs");
+const path = require("path");
 const { log } = require("./logging.js");
 
 // how often we look for new commits, in minutes
 const CHECK_MINUTES = Math.max(1, Number(process.env.AUTO_DEPLOY_MINUTES) || 2);
+
+const SAVE_WAIT_MS = 10 * 1000;
 
 let started = false;
 let busy = false;
@@ -43,6 +47,58 @@ async function pm2Save() {
         log.info("deploy", "ran pm2 save");
     } catch (error) {
         log.error("deploy", "pm2 save failed, restarting anyway:", error.message);
+    }
+}
+
+async function brokenFile(changed, dir = __dirname) {
+    for (const file of changed.split("\n").map(line => line.trim()).filter(line => line.endsWith(".js"))) {
+        if (!fs.existsSync(path.join(dir, file))) {
+            continue;
+        }
+        try {
+            await run(process.execPath, ["--check", path.join(dir, file)], 30 * 1000);
+        } catch (error) {
+            return { file, message: error.message.split("\n").slice(0, 4).join(" ") };
+        }
+    }
+    return null;
+}
+
+const DETOXIFY_PM2_NAME = process.env.DETOXIFY_PM2_NAME || "detoxify";
+
+function detoxifyPython(dir = __dirname) {
+    const venv = path.join(dir, "detoxify", "venv", "bin", "python");
+    return fs.existsSync(venv) ? venv : "python3";
+}
+
+async function brokenPython(changed, dir = __dirname, python = detoxifyPython(dir)) {
+    for (const file of changed.split("\n").map(line => line.trim()).filter(line => line.endsWith(".py"))) {
+        if (!fs.existsSync(path.join(dir, file))) {
+            continue;
+        }
+        try {
+            const source = path.join(dir, file);
+            await run(python, ["-c", "import sys; compile(open(sys.argv[1], encoding='utf-8').read(), sys.argv[1], 'exec')", source], 30 * 1000);
+        } catch (error) {
+            return { file, message: error.message.split("\n").slice(-3).join(" ") };
+        }
+    }
+    return null;
+}
+
+function touchesDetoxify(changed) {
+    return /^detoxify\//m.test(changed);
+}
+
+async function restartDetoxify() {
+    if (process.env.pm_id === undefined) {
+        return;
+    }
+    try {
+        await run("pm2", ["restart", DETOXIFY_PM2_NAME], 60 * 1000);
+        log.info("deploy", `restarted ${DETOXIFY_PM2_NAME} because detoxify/ changed`);
+    } catch (error) {
+        log.error("deploy", `couldnt restart ${DETOXIFY_PM2_NAME}, restart it by hand:`, error.message);
     }
 }
 
@@ -87,15 +143,34 @@ async function check(beforeRestart) {
         }
 
         const changed = await git("diff", "--name-only", before, "HEAD");
+        const broken = await brokenFile(changed) || await brokenPython(changed);
+        if (broken) {
+            failedAt = latest;
+            await git("reset", "--keep", before);
+            log.error("deploy", `${broken.file} does not parse, went back to the old version and not restarting:`, broken.message);
+            return;
+        }
         if (/^package(-lock)?\.json$/m.test(changed)) {
             log.info("deploy", "dependencies changed, running npm install");
             await run("npm", ["install"], 5 * 60 * 1000);
         }
 
+        if (/^detoxify\/requirements\.txt$/m.test(changed)) {
+            log.warn("deploy", "detoxify/requirements.txt changed, install it by hand in detoxify/venv (pip install -r requirements.txt)");
+        }
+
         await pm2Save();
 
+        if (touchesDetoxify(changed)) {
+            await restartDetoxify();
+        }
+
         if (beforeRestart) {
-            beforeRestart();
+            try {
+                await waitForSave(beforeRestart);
+            } catch (error) {
+                log.error("deploy", "saving before the restart failed, restarting anyway:", error.message);
+            }
         }
         log.info("deploy", "update finished, restarting the bot");
         process.exit(0);
@@ -103,6 +178,21 @@ async function check(beforeRestart) {
         log.error("deploy", "auto deploy check failed:", error.message);
     } finally {
         busy = false;
+    }
+}
+
+async function waitForSave(beforeRestart) {
+    let timer;
+    const stalled = new Promise(resolve => {
+        timer = setTimeout(() => {
+            log.error("deploy", "saving before the restart is taking too long, restarting anyway");
+            resolve();
+        }, SAVE_WAIT_MS);
+    });
+    try {
+        await Promise.race([beforeRestart(), stalled]);
+    } finally {
+        clearTimeout(timer);
     }
 }
 
@@ -117,4 +207,4 @@ function start({ beforeRestart } = {}) {
     setInterval(() => check(beforeRestart), CHECK_MINUTES * 60 * 1000).unref();
 }
 
-module.exports = { start };
+module.exports = { start, check, brokenFile, brokenPython, touchesDetoxify };

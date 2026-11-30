@@ -5,6 +5,7 @@ const path = require("node:path");
 
 const { reply } = require("./utils.js");
 const { log } = require("./logging.js");
+const { keepBrokenCopy } = require("./backup.js");
 
 const STATE_FILE = path.join(__dirname, "antiban-state.json");
 
@@ -45,7 +46,7 @@ const MAX_QUEUE_WAIT_MS = 120 * 1000;
 
 // Commands that call outside services or use a lot of CPU.
 const HEAVY_COMMANDS = new Set([
-    "!song", "!video", "!togif", "!tomp3", "!removebg", "!tts", "!ttsticker", "!ttscss", "!sticker", "!animsticker", "!edit", "!translate", "!wiki", "!define", "!fact", "!joke",
+    "!song", "!video", "!togif", "!tomp3", "!removebg", "!tts", "!ts", "!tscss", "!sticker", "!animsticker", "!edit", "!translate", "!wiki", "!define", "!fact", "!joke",
     "!summarise", "!plane", "!weather", "!scp", "!roast", "!compliment", "!websearch", "!read", "!tldr", "!screenshot", "!gif", "!image"
 ]);
 
@@ -117,6 +118,7 @@ function loadState() {
         }
     } catch (error) {
         if (error.code !== "ENOENT") {
+            keepBrokenCopy(STATE_FILE);
             log.error("antiban", "Could not read antiban-state.json, starting fresh:", error);
         }
     }

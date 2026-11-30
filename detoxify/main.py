@@ -68,8 +68,8 @@ else:
 
 print(f"badword model: {MODEL_CHOICE}")
 
-# one message at a time so the pi's cores dont fight over the model
-model_lock = threading.Lock()
+text_lock = threading.Lock()
+image_lock = threading.Lock()
 
 API_KEY = os.environ.get("BADWORD_API_KEY")
 
@@ -100,7 +100,7 @@ def analyze(
         )
 
     try:
-        with model_lock:
+        with text_lock:
             scores = get_scores(request.text)
 
         return {
@@ -181,11 +181,14 @@ def analyze_image(
         raise HTTPException(status_code=400, detail="That is not a picture")
 
     try:
-        with model_lock:
+        with image_lock:
             nsfw = explicit_score(picture)
             text = read_text(picture)
-            # a few letters is just noise, the text model would only guess
-            scores = get_scores(text) if len(text) >= 3 else {}
+        # a few letters is just noise, the text model would only guess
+        scores = {}
+        if len(text) >= 3:
+            with text_lock:
+                scores = get_scores(text)
 
         return {"nsfw": nsfw, "text": text, "scores": scores}
 

@@ -3,6 +3,7 @@
 // and handleCommand(), and they return true if they used it.
 
 const { reply } = require("./utils.js");
+const eggs = require("./eggs.js");
 const { randomWord, getDefinition } = require("./wordhelper.js");
 const { askDesktop } = require("./aitools.js");
 const { getGroupSetting } = require("./config.js");
@@ -10,6 +11,7 @@ const { log, describeSender, describeGroup } = require("./logging.js");
 const fs = require("fs");
 const path = require("path");
 const chessgame = require("./chessgame.js");
+const { keepBrokenCopy } = require("./backup.js");
 const sharp = require("sharp");
 
 // ============================================================
@@ -31,6 +33,7 @@ function loadSavedGames() {
         return JSON.parse(fs.readFileSync(GAMES_STATE_FILE, "utf8"));
     } catch (error) {
         if (error.code !== "ENOENT") {
+            keepBrokenCopy(GAMES_STATE_FILE);
             log.error("games", "Could not read games-state.json:", error);
         }
         return null;
@@ -1275,6 +1278,7 @@ async function awardTournamentPoint(sock, groupId, playerId, expectedTournament)
             text: `@${playerId.split("@")[0]} wins the tournament with ${score} points!`,
             mentions: [playerId]
         });
+        eggs.event("tournament", { sock, chatId: groupId });
         return;
     }
 
@@ -1504,7 +1508,7 @@ async function handleCoin(sock, msg, ctx) {
         return;
     }
 
-    await reply(sock, msg, Math.random() < 0.5 ? "Heads." : "Tails.");
+    await reply(sock, msg, eggs.coinLine(ctx.chatId) || (Math.random() < 0.5 ? "Heads." : "Tails."));
 }
 
 
@@ -1538,6 +1542,7 @@ async function handleRoll(sock, msg, ctx) {
     }
 
     const rolls = Array.from({ length: count }, () => randomInt(1, sides));
+    eggs.rolled(sock, msg, { chatId: ctx.chatId, senderJid: ctx.senderJid, max: rolls.every(roll => roll === sides) });
     if (count === 1) {
         await reply(sock, msg, `You rolled a ${rolls[0]} (d${sides}).`);
         return;
@@ -1580,6 +1585,7 @@ async function handleRps(sock, msg, ctx) {
     }
 
     await reply(sock, msg, `You chose ${choice}, I chose ${botChoice}. ${result}`);
+    eggs.rps(sock, msg, { chatId: ctx.chatId, senderJid: ctx.senderJid, tie: result === "It's a tie." });
 }
 
 
@@ -1800,6 +1806,7 @@ async function handleTttMove(sock, chatId, senderJid, text) {
                 (winner ? `${tag(senderJid)} wins!` : "It's a draw."),
             mentions: [senderJid]
         });
+        eggs.event("tttdraw", { sock, chatId, when: !winner });
         return true;
     }
 
@@ -1820,6 +1827,7 @@ async function handleTttMove(sock, chatId, senderJid, text) {
             await sock.sendMessage(chatId, {
                 text: `${renderTttBoard(game.board)}\nI played ${botSquare + 1}. ${botWinner ? "I win!" : "It's a draw."}`
             });
+            eggs.event("tttdraw", { sock, chatId, when: !botWinner });
             return true;
         }
 
@@ -2019,6 +2027,7 @@ async function handleNumGuessAnswer(sock, msg, chatId, senderJid, text) {
             text: `${tag(senderJid)} got it! The number was ${game.secret}, found in ${game.guesses} ${game.guesses === 1 ? "guess" : "guesses"}.`,
             mentions: [senderJid]
         });
+        eggs.event("numguessone", { sock, chatId, when: game.guesses === 1 });
         return true;
     }
 
@@ -2275,6 +2284,7 @@ async function handleWordle(sock, msg, ctx) {
                 text: `${wordleBoard(game)}\n${tag(senderJid)} solved it in ${game.guesses.length}/${WORDLE_MAX_GUESSES}! The word was "${game.word}".`,
                 mentions: [senderJid]
             });
+            eggs.event("wordleone", { sock, chatId, when: game.guesses.length === 1 });
             return;
         }
 
@@ -2485,6 +2495,7 @@ async function handleAnagramAnswer(sock, msg, chatId, senderJid, text) {
         text: `${tag(senderJid)} got it first. The word was "${game.word}".`,
         mentions: [senderJid]
     });
+    eggs.event("anagramfast", { sock, chatId, when: Date.now() - (game.startedAt || 0) < 3000 });
     return true;
 }
 
@@ -2597,6 +2608,7 @@ async function handleHotPotato(sock, msg, ctx) {
                 text: `The potato has exploded. ${tag(newGame.holder.jid)} was holding it.`,
                 mentions: [newGame.holder.jid]
             });
+            eggs.event("potato", { sock, chatId });
         } catch (error) {
             log.error("games", "Error sending hot potato explosion:", error);
         }
@@ -2642,6 +2654,7 @@ async function handlePass(sock, msg, ctx) {
     }
     if (botIds(sock).includes(target.jid)) {
         await reply(sock, msg, "The potato cannot be passed to the bot. Please choose another player.");
+        eggs.event("passbot", { sock, chatId, msg });
         return;
     }
 
@@ -2738,6 +2751,7 @@ async function finishBlackjack(sock, msg, game, bust) {
             verdict
         ].join("\n")
     );
+    eggs.blackjack(sock, msg, { chatId: msg.key.remoteJid, senderJid: game.starterJid, won: verdict.includes("You win.") });
 }
 
 async function handleBlackjack(sock, msg, ctx) {
@@ -2794,6 +2808,7 @@ async function handleBlackjack(sock, msg, ctx) {
                 dealerNatural ? "Both of you have blackjack, so it is a tie." : "Blackjack. You win."
             ].join("\n")
         );
+        eggs.blackjack(sock, msg, { chatId, senderJid, won: !dealerNatural });
         return;
     }
     blackjackGames.set(chatId, newGame);
@@ -2977,6 +2992,7 @@ async function handleWordChainAnswer(sock, msg, chatId, senderJid, text) {
     game.letter = word[word.length - 1];
     armWordChainTimer(sock, chatId, game);
     await reply(sock, msg, wordChainText(game));
+    eggs.event("wordchain", { sock, chatId, msg });
     return true;
 }
 
@@ -3229,11 +3245,13 @@ async function handleMinesweeperAnswer(sock, msg, chatId, senderJid, text) {
         minesweeperPlaceMines(game, row, col);
         game.started = true;
     }
+    game.digs = (game.digs || 0) + 1;
     if (game.mineAt.has(key)) {
         game.exploded = key;
         clearGameTimers(game);
         minesweeperGames.delete(chatId);
         await sendMinesweeper(sock, chatId, game, tag(senderJid) + " hit a mine!", true, [senderJid]);
+        eggs.event("minesweeper", { sock, chatId, when: game.digs === 2 });
         return true;
     }
     minesweeperOpen(game, row, col);
@@ -3561,6 +3579,7 @@ async function handleCrosswordAnswer(sock, msg, chatId, senderJid, text) {
         clearGameTimers(game);
         crosswordGames.delete(chatId);
         await sendCrossword(sock, chatId, game, tag(senderJid) + " solved " + label + ", the crossword is complete!", [senderJid]);
+        eggs.event("crossword", { sock, chatId });
         return true;
     }
     armCrosswordTimer(sock, chatId, game);
@@ -3923,6 +3942,7 @@ async function handleConnect4Move(sock, chatId, senderJid, text) {
             clearGameTimers(game);
             connect4Games.delete(chatId);
             await sendConnect4(sock, chatId, game, `I played ${botCol + 1}. ${botLine ? "I win!" : "It's a draw."}`, [senderJid]);
+            eggs.event("connect4bot", { sock, chatId, when: Boolean(botLine) });
             return true;
         }
         armConnect4Timer(sock, chatId, game);
@@ -3996,6 +4016,7 @@ async function hangmanGuess(sock, msg, chatId, senderJid, game, guess) {
             await sendHangman(sock, chatId, game, `${tag(senderJid)} got it. The word was "${game.word}".`, [senderJid]);
         } else {
             await sendHangman(sock, chatId, game, `The man was hanged. The word was "${game.word}".`, [], true);
+            eggs.event("hangmanlose", { sock, chatId });
         }
         return;
     }
@@ -4229,8 +4250,10 @@ async function handleTriviaAnswer(sock, msg, chatId, senderJid, text) {
         return true;
     }
 
+    const firstWrong = game.tried.size === 0;
     game.tried.add(senderJid);
     await reply(sock, msg, "Wrong. You are out for this question.");
+    eggs.event("trivia", { sock, chatId, msg, when: firstWrong });
     return true;
 }
 
@@ -4335,6 +4358,7 @@ async function handleAnswer(sock, msg, { chatId, senderJid, text }) {
                 text: `@${senderJid.split("@")[0]} solved it first. The word was "${decryptGame.word}". impressive.`,
                 mentions: [senderJid]
             });
+            eggs.event("decryptclean", { sock, chatId, when: !decryptGame.hintsUsed });
         }
         return true;
     }
@@ -4371,6 +4395,7 @@ async function handleAnswer(sock, msg, { chatId, senderJid, text }) {
                 text: `@${senderJid.split("@")[0]} solved it first!`,
                 mentions: [senderJid]
             });
+            eggs.event("mathfast", { sock, chatId, when: Date.now() - (mathGame.startedAt || 0) < 2000 });
         }
         return true;
     }
