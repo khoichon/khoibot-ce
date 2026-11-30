@@ -22,6 +22,37 @@ function deobfuscate(text) {
 
 
 
+const RETRY_DELAY_MS = 2000;
+const RETRY_PAUSE_MS = 15000;
+let retriesPausedUntil = 0;
+
+function isConnectionError(error) {
+    return error?.name !== "TimeoutError" && error?.name !== "AbortError" && error?.message === "fetch failed";
+}
+
+async function withConnectionRetry(send, { delayMs = RETRY_DELAY_MS } = {}) {
+    try {
+        return await send();
+    } catch (error) {
+        if (!isConnectionError(error) || Date.now() < retriesPausedUntil) {
+            throw error;
+        }
+        await new Promise(resolve => setTimeout(resolve, delayMs));
+        try {
+            return await send();
+        } catch (retryError) {
+            if (isConnectionError(retryError)) {
+                retriesPausedUntil = Date.now() + RETRY_PAUSE_MS;
+            }
+            throw retryError;
+        }
+    }
+}
+
+function resetRetryPause() {
+    retriesPausedUntil = 0;
+}
+
 async function analyzeText(text) {
     const apiKey = process.env.BADWORD_API_KEY;
 
@@ -29,7 +60,7 @@ async function analyzeText(text) {
         throw new Error("BADWORD_API_KEY is not configured");
     }
 
-    const response = await fetch(API_URL, {
+    const response = await withConnectionRetry(() => fetch(API_URL, {
         method: "POST",
         // dont wait forever if the model api hangs, errors already fail open
         signal: AbortSignal.timeout(8000),
@@ -42,7 +73,7 @@ async function analyzeText(text) {
         body: JSON.stringify({
             text
         })
-    });
+    }));
 
     if (!response.ok) {
         throw new Error(
@@ -101,7 +132,7 @@ async function analyzeImage(buffer) {
         throw new Error("BADWORD_API_KEY is not configured");
     }
 
-    const response = await fetch(IMAGE_API_URL, {
+    const response = await withConnectionRetry(() => fetch(IMAGE_API_URL, {
         method: "POST",
         // the pi needs a few seconds for a picture, but dont wait forever
         signal: AbortSignal.timeout(20000),
@@ -112,7 +143,7 @@ async function analyzeImage(buffer) {
         body: JSON.stringify({
             image: buffer.toString("base64")
         })
-    });
+    }));
 
     if (!response.ok) {
         throw new Error(
@@ -144,5 +175,8 @@ module.exports = {
     analyzeText,
     analyzeImage,
     isToxic,
-    isImageBad
+    isImageBad,
+    withConnectionRetry,
+    isConnectionError,
+    resetRetryPause
 };

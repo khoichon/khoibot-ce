@@ -1,7 +1,7 @@
 // Extra commands, all behind ENABLE_EXTRA_COMMANDS=1 (off by default).
 //
-//   !fact  !joke  !define  !wiki  !translate  !quote  !tts  !ttsticker  !ttscss  !sticker  !animsticker  !edit  !roast  !compliment
-//   !automute  !autounmute  !mutechat  !unmutechat  !mute  !unmute  !ban  !unban  !execute  !add !warn !unwarn !modlog !delete
+//   !fact  !joke  !define  !wiki  !translate  !quote  !tts  !ts  !tscss  !sticker  !animsticker  !edit  !roast  !compliment
+//   !automute  !autounmute  !mute  !unmute  !shush  !unshush  !ban  !unban  !execute  !add !warn !unwarn !modlog !delete
 //
 // index.js calls init(sock) once per socket and handleCommand() for every
 // command, handleCommand() returns true when it used the message.
@@ -10,8 +10,10 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { downloadMediaMessage } = require("baileys");
+const { keepBrokenCopy } = require("./backup.js");
 
 const { getText, reply, recentKeys } = require("./utils.js");
+const eggs = require("./eggs.js");
 const { log } = require("./logging.js");
 const aitools = require("./aitools.js");
 const animation = require("./animation.js");
@@ -38,7 +40,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 let state = {
     // { chatId, action: "mute" | "unmute", time: "HH:MM", mode: "once" | "all", lastFired }
     rules: [],
-    // { chatId, until } for a timed !mute
+    // { chatId, until } for a timed !shush
     mutes: [],
     // { chatId, ids, until, jid } for a !ban, until is null for a permanent one,
     // jid is who got banned so the bot can tag them when it runs out
@@ -50,7 +52,7 @@ let state = {
     forceBans: [],
     // phone numbers added with !blacklist, get removed as soon as they join a group
     blacklist: [],
-    // each persons saved !ttscss style
+    // each persons saved !tscss style
     ttscss: {}
 };
 
@@ -82,6 +84,7 @@ if (Array.isArray(saved.warns)) { state.warns = saved.warns.filter(entry => entr
         }
     } catch (error) {
         if (error.code !== "ENOENT") {
+            keepBrokenCopy(STATE_FILE);
             log.error("extras", "Could not read extras-state.json, starting fresh:", error);
         }
     }
@@ -429,6 +432,8 @@ async function handleTranslate(sock, msg, { text, commandPrefix }) {
 // Stickers
 // ============================================================
 
+const MAX_INPUT_PIXELS = 50 * 1000 * 1000;
+
 // WhatsApp wants a 512x512 webp, and static stickers should stay under about 100KB.
 async function toStickerBuffer(input) {
     // loaded here so the bot still starts if sharp is not available
@@ -436,7 +441,7 @@ async function toStickerBuffer(input) {
     let quality = 80;
     let output;
     do {
-        output = await sharp(input)
+        output = await sharp(input, { limitInputPixels: MAX_INPUT_PIXELS })
             .resize(512, 512, { fit: "contain", background: { r: 0, g: 0, b: 0, alpha: 0 } })
             .webp({ quality })
             .toBuffer();
@@ -502,18 +507,38 @@ async function handleSticker(sock, msg, { commandPrefix }) {
     }
 
     try {
-        const buffer = await downloadMediaMessage(
-            found.image,
-            "buffer",
-            {},
-            { logger: silentLogger, reuploadRequest: sock.updateMediaMessage }
-        );
+        const buffer = await downloadCapped(sock, found.image);
         const sticker = await toStickerBuffer(buffer);
         await sock.sendMessage(msg.key.remoteJid, { sticker }, { quoted: msg });
     } catch (error) {
+        if (error.code === "TOO_LARGE") {
+            await reply(sock, msg, "That image is too large (20 MB maximum).");
+            return;
+        }
         log.error("extras", "Sticker error:", error);
         await reply(sock, msg, "The sticker could not be created. The image may have expired, so please send it again.");
     }
+}
+
+async function downloadCapped(sock, source) {
+    const limit = animation.VIDEO_MAX_INPUT_BYTES;
+    const stream = await downloadMediaMessage(
+        source,
+        "stream",
+        {},
+        { logger: silentLogger, reuploadRequest: sock.updateMediaMessage }
+    );
+    const chunks = [];
+    let total = 0;
+    for await (const chunk of stream) {
+        total += chunk.length;
+        if (total > limit) {
+            stream.destroy();
+            throw Object.assign(new Error("download is over the size limit"), { code: "TOO_LARGE" });
+        }
+        chunks.push(chunk);
+    }
+    return Buffer.concat(chunks);
 }
 
 // !edit works on an image or a sticker, as a reply or as the caption of an image.
@@ -579,12 +604,7 @@ async function handleEdit(sock, msg, { text, commandPrefix }) {
     }
 
     try {
-        const buffer = await downloadMediaMessage(
-            source.target,
-            "buffer",
-            {},
-            { logger: silentLogger, reuploadRequest: sock.updateMediaMessage }
-        );
+        const buffer = await downloadCapped(sock, source.target);
         const [operation] = parsed.operations;
         if (operation.type === "grid") {
             const image = await stickerEdit.renderGrid(buffer, operation.step);
@@ -598,6 +618,10 @@ async function handleEdit(sock, msg, { text, commandPrefix }) {
         const sticker = await stickerEdit.toSticker(await stickerEdit.render(buffer, parsed.operations));
         await sock.sendMessage(msg.key.remoteJid, { sticker }, { quoted: msg });
     } catch (error) {
+        if (error.code === "TOO_LARGE") {
+            await reply(sock, msg, "That image is too large (20 MB maximum).");
+            return;
+        }
         log.error("extras", "Sticker edit error:", error);
         await reply(sock, msg, "The sticker could not be edited. The image may have expired, so please send it again.");
     }
@@ -609,7 +633,7 @@ async function handleEdit(sock, msg, { text, commandPrefix }) {
 // A video or GIF becomes an animated sticker (reply to it, or send it with the
 // command as the caption). Images can be combined into a slideshow:
 //   !animsticker add   (on each image or sticker, 2 to 8)  then  !animsticker done
-// Animated text stickers are made with !ttsticker <text> -anim <style>.
+// Animated text stickers are made with !ts <text> -anim <style>.
 // ============================================================
 
 const SLIDESHOW_MAX_IMAGES = 8;
@@ -650,12 +674,7 @@ function findMedia(msg) {
 }
 
 function download(sock, media) {
-    return downloadMediaMessage(
-        media.source,
-        "buffer",
-        {},
-        { logger: silentLogger, reuploadRequest: sock.updateMediaMessage }
-    );
+    return downloadCapped(sock, media.source);
 }
 
 async function sendAnimated(sock, msg, sticker) {
@@ -666,7 +685,7 @@ async function handleAnimSticker(sock, msg, { text, commandPrefix }) {
     const usage = [
         `Videos and GIFs: reply to one with ${commandPrefix}animsticker, or send it with ${commandPrefix}animsticker as the caption.`,
         `Slideshow: use ${commandPrefix}animsticker add on 2 to ${SLIDESHOW_MAX_IMAGES} images or stickers (reply to each, or send an image with it as the caption), then ${commandPrefix}animsticker done. Use ${commandPrefix}animsticker cancel to start over.`,
-        `Animated text: ${commandPrefix}ttsticker <text> -anim <${animation.STYLES.join("|")}>`
+        `Animated text: ${commandPrefix}ts <text> -anim <${animation.STYLES.join("|")}>`
     ].join("\n");
 
     const action = argsOf(text).split(/\s+/)[0].toLowerCase();
@@ -836,7 +855,7 @@ async function handleTts(sock, msg, { text, commandPrefix }) {
 }
 
 // ============================================================
-// !ttsticker [font] <text> [-bg <color>] [-clr <color>] [-size <number>]
+// !ts [font] <text> [-bg <color>] [-clr <color>] [-size <number>]
 // Draws the text on a 512x512 image and sends it as a sticker.
 // The fonts have to be installed on the machine running the bot, if one is
 // missing the system falls back to a default font.
@@ -956,8 +975,8 @@ function wrapText(text, fontSize, ratio, maxWidth) {
 
 async function handleTtsticker(sock, msg, { text, commandPrefix }) {
     const usage = [
-        `Usage: ${commandPrefix}ttsticker [font] <text> [-bg <color>] [-clr <color>] [-size <number>] [-anim <style>] [-var <axis=value,...>]`,
-        `Alternatively, reply to a message with ${commandPrefix}ttsticker.`,
+        `Usage: ${commandPrefix}ts [font] <text> [-bg <color>] [-clr <color>] [-size <number>] [-anim <style>] [-var <axis=value,...>]`,
+        `Alternatively, reply to a message with ${commandPrefix}ts.`,
         "Colors may be a hex code such as #112233, a basic color name such as red, or two colors separated by a comma for a gradient (red,blue).",
         `Include &#rrggbb within the text to change the color from that point onward.\nAvailable fonts: ${Object.keys(FONTS).join(", ")}\nAnimations (-anim): ${animation.STYLES.join(", ")}\nVariable fonts (kablammo, bitcountink) take -var with axis=value pairs, for example -var wght=700,MORF=30.`
     ].join("\n");
@@ -1288,7 +1307,7 @@ async function handleTtsticker(sock, msg, { text, commandPrefix }) {
 
 
 // ============================================================
-// !ttscss <text> [-css "<css>"] [-bg <background>] [-clr <color>] [-size <number>]
+// !tscss <text> [-css "<css>"] [-bg <background>] [-clr <color>] [-size <number>]
 // ============================================================
 
 const TTSCSS_FLAG = /(?<!\S)-(css|bg|clr|size)\s+(?:"([^"]*)"|\u201c([^\u201d]*)\u201d|'([^']*)'|(\S+))/gi;
@@ -1349,12 +1368,12 @@ function describeTtscssStyle(style) {
 
 async function handleTtscss(sock, msg, { text, senderJid, commandPrefix }) {
     const usage = [
-        `Usage: ${commandPrefix}ttscss <text> [-css "<css>"] [-bg <background>] [-clr <color>] [-size <number>]`,
-        `Alternatively, reply to a message with ${commandPrefix}ttscss.`,
-        `Example: ${commandPrefix}ttscss hello -clr gold -bg "linear-gradient(red, blue)" -css "text-shadow: 0 0 10px white; letter-spacing: 4px"`,
-        `You can also write the css after a | instead of using -css: ${commandPrefix}ttscss hello | color: gold; text-shadow: 0 0 10px white`,
+        `Usage: ${commandPrefix}tscss <text> [-css "<css>"] [-bg <background>] [-clr <color>] [-size <number>]`,
+        `Alternatively, reply to a message with ${commandPrefix}tscss.`,
+        `Example: ${commandPrefix}tscss hello -clr gold -bg "linear-gradient(red, blue)" -css "text-shadow: 0 0 10px white; letter-spacing: 4px"`,
+        `You can also write the css after a | instead of using -css: ${commandPrefix}tscss hello | color: gold; text-shadow: 0 0 10px white`,
         "Put anything with spaces in quotes. -css takes normal css for the text, -bg is the background behind it (transparent works), -clr is the text color.",
-        `${commandPrefix}ttscss save <flags> keeps a default style for you, ${commandPrefix}ttscss reset clears it and ${commandPrefix}ttscss show tells you what it is.`
+        `${commandPrefix}tscss save <flags> keeps a default style for you, ${commandPrefix}tscss reset clears it and ${commandPrefix}tscss show tells you what it is.`
     ].join("\n");
 
     const user = senderJid || msg.key.participant || msg.key.remoteJid;
@@ -1395,12 +1414,12 @@ async function handleTtscss(sock, msg, { text, senderJid, commandPrefix }) {
     if (word === "save") {
         const style = ttscssStyleOf(flags);
         if (!style) {
-            await reply(sock, msg, `Give at least one flag to save, for example ${commandPrefix}ttscss save -clr gold.`);
+            await reply(sock, msg, `Give at least one flag to save, for example ${commandPrefix}tscss save -clr gold.`);
             return;
         }
         state.ttscss[user] = style;
         saveState();
-        await reply(sock, msg, `Saved your default style: ${describeTtscssStyle(style)}\nIt is used for every ${commandPrefix}ttscss sticker unless you specify a different one.`);
+        await reply(sock, msg, `Saved your default style: ${describeTtscssStyle(style)}\nIt is used for every ${commandPrefix}tscss sticker unless you specify a different one.`);
         return;
     }
 
@@ -1436,7 +1455,7 @@ async function handleTtscss(sock, msg, { text, senderJid, commandPrefix }) {
         }
         if (error.code === "NOPLAYWRIGHT" || error.code === "NOBROWSER") {
             log.error("extras", `ttscss is not set up: ${error.message}`);
-            await reply(sock, msg, `${commandPrefix}ttscss is not set up on this machine yet.`);
+            await reply(sock, msg, `${commandPrefix}tscss is not set up on this machine yet.`);
             return;
         }
         log.error("extras", "ttscss error:", error);
@@ -1611,9 +1630,9 @@ function init(sock) {
     }
 }
 
-// !mutechat / !unmutechat
-// !mutechat on its own mutes the group for good. !mutechat 2h, !mutechat 120min or
-// !mutechat 1h30min mutes it for that long and unmutes it again by itself.
+// !mute / !unmute
+// !mute on its own mutes the group for good. !mute 2h, !mute 120min or
+// !mute 1h30min mutes it for that long and unmutes it again by itself.
 // muting here is the same as !automute: only admins can send messages, so the
 // bot has to be an admin to change it.
 // ============================================================
@@ -1653,7 +1672,7 @@ function describeDuration(ms) {
 }
 
 async function handleMuteChat(sock, msg, { chatId, text, isGroup, trusted, groupAdmin, commandPrefix }) {
-    const muting = text.trim().split(/\s+/)[0].toLowerCase() === "!mutechat";
+    const muting = text.trim().split(/\s+/)[0].toLowerCase() === "!mute";
 
     if (!isGroup) {
         await reply(sock, msg, "This command can only be used in a group.");
@@ -1673,8 +1692,8 @@ async function handleMuteChat(sock, msg, { chatId, text, isGroup, trusted, group
             await reply(
                 sock,
                 msg,
-                `Use ${commandPrefix}mutechat on its own to mute for good, or add a time from 1min to 30d, ` +
-                `like ${commandPrefix}mutechat 2h, ${commandPrefix}mutechat 120min or ${commandPrefix}mutechat 1h30min.`
+                `Use ${commandPrefix}mute on its own to mute for good, or add a time from 1min to 30d, ` +
+                `like ${commandPrefix}mute 2h, ${commandPrefix}mute 120min or ${commandPrefix}mute 1h30min.`
             );
             return;
         }
@@ -1688,7 +1707,7 @@ async function handleMuteChat(sock, msg, { chatId, text, isGroup, trusted, group
         return;
     }
 
-    // a new !mutechat or an !unmutechat replaces any timer already running for this group
+    // a new !mute or an !unmute replaces any timer already running for this group
     state.mutes = state.mutes.filter((entry) => entry.chatId !== chatId);
     if (duration) {
         state.mutes.push({ chatId, until: Date.now() + duration });
@@ -1700,7 +1719,7 @@ async function handleMuteChat(sock, msg, { chatId, text, isGroup, trusted, group
     } else if (duration) {
         await reply(sock, msg, `The group has been muted for ${describeDuration(duration)}. Only administrators can send messages.`);
     } else {
-        await reply(sock, msg, `The group has been muted. Only administrators can send messages until someone runs ${commandPrefix}unmutechat.`);
+        await reply(sock, msg, `The group has been muted. Only administrators can send messages until someone runs ${commandPrefix}unmute.`);
     }
 }
 
@@ -1774,7 +1793,7 @@ async function botIsAdmin(sock, chatId) {
 
 async function handleMuteUser(sock, msg, ctx) {
     const { chatId, text, isGroup, trusted, groupAdmin, senderJid, commandPrefix } = ctx;
-    const muting = text.trim().split(/\s+/)[0].toLowerCase() === "!mute";
+    const muting = text.trim().split(/\s+/)[0].toLowerCase() === "!shush";
 
     if (!isGroup) {
         await reply(sock, msg, "This command can only be used in a group.");
@@ -1788,8 +1807,8 @@ async function handleMuteUser(sock, msg, ctx) {
     const { target, words } = pickTarget(msg, text);
     if (!target) {
         await reply(sock, msg, muting
-            ? `Say who to mute: ${commandPrefix}mute [time] @user <reason>, or reply to them with ${commandPrefix}mute [time] <reason>.`
-            : `Say who to unmute: ${commandPrefix}unmute @user, reply to them with ${commandPrefix}unmute, or ${commandPrefix}unmute <phone number>.`);
+            ? `Say who to shush: ${commandPrefix}shush [time] @user <reason>, or reply to them with ${commandPrefix}shush [time] <reason>.`
+            : `Say who to unshush: ${commandPrefix}unshush @user, reply to them with ${commandPrefix}unshush, or ${commandPrefix}unshush <phone number>.`);
         return;
     }
 
@@ -1806,14 +1825,14 @@ async function handleMuteUser(sock, msg, ctx) {
     if (words.length && parseDuration(words[0]) !== null) {
         duration = parseDuration(words.shift());
         if (duration < MIN_MUTE_MS || duration > MAX_MUTE_MS) {
-            await reply(sock, msg, `I couldn't use that time. Try something like ${commandPrefix}mute 2h @user <reason> (1 minute to 30 days).`);
+            await reply(sock, msg, `I couldn't use that time. Try something like ${commandPrefix}shush 2h @user <reason> (1 minute to 30 days).`);
             return;
         }
     }
 
     const reason = words.join(" ").trim().slice(0, 200);
     if (!reason) {
-        await reply(sock, msg, `Give a reason for the mute: ${commandPrefix}mute [time] @user <reason>.`);
+        await reply(sock, msg, `Give a reason for the mute: ${commandPrefix}shush [time] @user <reason>.`);
         return;
     }
 
@@ -1826,7 +1845,7 @@ async function handleMuteUser(sock, msg, ctx) {
     const ids = idsOfMember(member);
     const me = [sock.user?.id, sock.user?.lid].filter(Boolean).map(userPart);
     if (ids.some(id => me.includes(id))) {
-        await reply(sock, msg, "I can't mute myself.");
+        await reply(sock, msg, eggs.selfLine("mute", msg.key.remoteJid, "I can't mute myself."));
         return;
     }
     const memberTrusted = [member.id, member.lid, member.phoneNumber, member.jid].some(id => isTrusted(id));
@@ -2081,7 +2100,7 @@ async function handleBan(sock, msg, { chatId, text, isGroup, trusted, groupAdmin
 
     const me = [sock.user?.id, sock.user?.lid].filter(Boolean).map(userPart);
     if (ids.some(id => me.includes(id))) {
-        await reply(sock, msg, "I can't ban myself.");
+        await reply(sock, msg, eggs.selfLine("ban", msg.key.remoteJid, "I can't ban myself."));
         return;
     }
 
@@ -2160,7 +2179,7 @@ async function handleExecute(sock, msg, { chatId, text, isGroup, trusted, groupA
 
     const me = [sock.user?.id, sock.user?.lid].filter(Boolean).map(userPart);
     if ([member.id, member.lid, member.phoneNumber, member.jid].some(x => x && me.includes(userPart(x)))) {
-        await reply(sock, msg, "I'm not executing myself.");
+        await reply(sock, msg, eggs.selfLine("execute", msg.key.remoteJid, "I'm not executing myself."));
         return;
     }
 
@@ -2183,6 +2202,147 @@ async function handleExecute(sock, msg, { chatId, text, isGroup, trusted, groupA
     });
 }
 
+
+const MAX_ADMIN_TARGETS = 10;
+
+function pickTargets(msg, text) {
+    const context = msg.message?.extendedTextMessage?.contextInfo;
+    const targets = [...(context?.mentionedJid || [])];
+    for (const word of argsOf(text).split(/[\s,]+/)) {
+        if (/^\+?\d{7,15}$/.test(word)) {
+            targets.push(`${word.replace("+", "")}@s.whatsapp.net`);
+        }
+    }
+    if (!targets.length && context?.participant) {
+        targets.push(context.participant);
+    }
+    return targets;
+}
+
+function nameList(names) {
+    if (names.length < 2) {
+        return names.join("");
+    }
+    return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+async function handleAdminChange(sock, msg, { chatId, text, isGroup, trusted, groupAdmin, commandPrefix }) {
+    const promoting = text.trim().split(/\s+/)[0].toLowerCase() === "!promote";
+    const verb = promoting ? "promote" : "demote";
+
+    if (!isGroup) {
+        await reply(sock, msg, "This command can only be used in a group.");
+        return;
+    }
+    if (!trusted && !groupAdmin) {
+        await reply(sock, msg, "Only group administrators and trusted users may use this command.");
+        return;
+    }
+
+    const wanted = pickTargets(msg, text);
+    if (!wanted.length) {
+        await reply(sock, msg, `Say who to ${verb}: ${commandPrefix}${verb} @user, reply to them with ${commandPrefix}${verb}, or ${commandPrefix}${verb} <phone number>.`);
+        return;
+    }
+
+    let participants = [];
+    try {
+        participants = (await sock.groupMetadata(chatId)).participants;
+    } catch (error) {
+        log.error("extras", "Could not look up the group members:", error);
+        await reply(sock, msg, "I couldn't look up the members of this group.");
+        return;
+    }
+
+    const me = [sock.user?.id, sock.user?.lid].filter(Boolean).map(userPart);
+    const sender = [msg.key.participant, msg.key.participantAlt].filter(Boolean).map(userPart);
+    const idsOf = member => [member.id, member.lid, member.phoneNumber, member.jid].filter(Boolean);
+
+    const unique = [...new Map(wanted.map(jid => [userPart(jid), jid])).values()];
+    const mentions = [];
+    const missing = [];
+    const already = [];
+    const failed = [];
+    const changing = [];
+    const extra = [];
+    const members = [];
+
+    for (const target of unique) {
+        const member = participants.find(p => idsOf(p).some(x => userPart(x) === userPart(target)));
+        if (!member) {
+            missing.push(`@${userPart(target)}`);
+        } else if (!members.includes(member)) {
+            members.push(member);
+        }
+    }
+
+    for (const member of members.slice(0, MAX_ADMIN_TARGETS)) {
+        const label = `@${userPart(member.id)}`;
+        mentions.push(member.id);
+
+        const ids = idsOf(member);
+        if (!promoting && ids.some(x => me.includes(userPart(x)))) {
+            extra.push("I'm not demoting myself.");
+            continue;
+        }
+        const refusal = eggs.adminRefusal(verb, chatId, ids, sender);
+        if (refusal) {
+            extra.push(refusal);
+            continue;
+        }
+
+        const isAdmin = member.admin === "admin" || member.admin === "superadmin";
+        if (promoting === isAdmin) {
+            already.push(label);
+        } else if (!promoting && member.admin === "superadmin") {
+            failed.push(label);
+        } else {
+            changing.push(member);
+        }
+    }
+
+    const done = [];
+    if (changing.length) {
+        try {
+            const results = await sock.groupParticipantsUpdate(chatId, changing.map(member => member.id), verb);
+            changing.forEach(member => {
+                const result = (results || []).find(entry => idsOf(member).some(x => userPart(x) === userPart(entry?.jid)));
+                const status = String(result?.status || "200");
+                (status === "200" ? done : failed).push(`@${userPart(member.id)}`);
+            });
+        } catch (error) {
+            log.error("extras", `Could not ${verb} the members:`, error);
+            failed.push(...changing.map(member => `@${userPart(member.id)}`));
+        }
+    }
+
+    const lines = [];
+    if (done.length) {
+        lines.push(`${promoting ? "Promoted" : "Demoted"} ${nameList(done)}.`);
+    }
+    if (already.length) {
+        const state = promoting
+            ? (already.length === 1 ? "is already a group admin" : "are already group admins")
+            : (already.length === 1 ? "isn't a group admin" : "aren't group admins");
+        lines.push(`${nameList(already)} ${state}.`);
+    }
+    if (failed.length) {
+        lines.push(`I couldn't ${verb} ${nameList(failed)}. Make sure I'm a group administrator${promoting ? "" : " and they aren't the group owner"}.`);
+    }
+    if (missing.length) {
+        lines.push(`I couldn't find ${nameList(missing)} in this group.`);
+    }
+    lines.push(...extra);
+    if (members.length > MAX_ADMIN_TARGETS) {
+        lines.push(`I only did the first ${MAX_ADMIN_TARGETS}.`);
+    }
+
+    await sock.sendMessage(chatId, { text: lines.join("\n"), mentions });
+
+    if (done.length) {
+        await eggs.event(`${verb}${done.length >= 3 ? "many" : ""}`, { sock, chatId, msg });
+    }
+}
 
 const MAX_DELETE = 100;
 const DELETE_GAP_MS = 600;
@@ -2522,7 +2682,7 @@ async function handleWarn(sock, msg, ctx) {
     const ids = idsOfMember(member);
     const me = [sock.user?.id, sock.user?.lid].filter(Boolean).map(userPart);
     if (ids.some(id => me.includes(id))) {
-        await reply(sock, msg, "I can't warn myself.");
+        await reply(sock, msg, eggs.selfLine("warn", msg.key.remoteJid, "I can't warn myself."));
         return;
     }
     // !mod warntrusted decides if trusted people and group admins can be warned, it is toggleed on by default
@@ -2686,6 +2846,16 @@ async function handleModlog(sock, msg, ctx) {
     cleanUserMutes();
     const limit = getGroupSetting(chatId, "warnlimit");
     const { target } = pickTarget(msg, text);
+    const withReasons = text.trim().split(/\s+/)[0].toLowerCase() === "!warnings";
+
+    const warnLine = entry => {
+        const head = `@${userPart(entry.jid)}: ${entry.times.length}/${limit}`;
+        if (!withReasons) {
+            return head;
+        }
+        const reasons = entry.times.map((time, index) => `${index + 1}. ${entry.reasons?.[time] || "no reason given"} (${describeDuration(Date.now() - time)} ago)`);
+        return [head, ...reasons].join("\n");
+    };
 
     const muteLine = mute => `${mute.reason} (${mute.until === null ? "until unmuted" : `${describeDuration(mute.until - Date.now())} left`})`;
 
@@ -2695,11 +2865,12 @@ async function handleModlog(sock, msg, ctx) {
         const muted = state.userMutes.filter(mute => mute.chatId === chatId);
         if (!warned.length && !muted.length) {
             await reply(sock, msg, "Nothing in the mod log for this group.");
+            eggs.event("modlogempty", { sock, chatId, msg });
             return;
         }
         const parts = [];
         if (warned.length) {
-            parts.push(`Warnings:\n${warned.map(entry => `@${userPart(entry.jid)}: ${entry.times.length}/${limit}`).join("\n")}`);
+            parts.push(`Warnings:\n${warned.map(warnLine).join("\n")}`);
         }
         if (muted.length) {
             parts.push(`Muted:\n${muted.map(mute => `@${userPart(mute.jid)}: ${muteLine(mute)}`).join("\n")}`);
@@ -2860,25 +3031,28 @@ const COMMANDS = {
     "!wiki": handleWiki,
     "!quote": handleQuote,
     "!translate": handleTranslate,
-    "!ttsticker": handleTtsticker,
+    "!ts": handleTtsticker,
     "!tts": handleTts,
-    "!ttscss": handleTtscss,
+    "!tscss": handleTtscss,
     "!sticker": handleSticker,
     "!animsticker": handleAnimSticker,
     "!edit": handleEdit,
     "!automute": handleAutoMute,
     "!autounmute": handleAutoMute,
-    "!mutechat": handleMuteChat,
-    "!unmutechat": handleMuteChat,
-    "!mute": handleMuteUser,
-    "!unmute": handleMuteUser,
+    "!mute": handleMuteChat,
+    "!unmute": handleMuteChat,
+    "!shush": handleMuteUser,
+    "!unshush": handleMuteUser,
     "!ban": handleBan,
     "!unban": handleBan,
     "!execute": handleExecute,
+    "!promote": handleAdminChange,
+    "!demote": handleAdminChange,
     "!delete": handleDelete,
     "!warn": handleWarn,
     "!unwarn": handleUnwarn,
-    "!modlog": handleModlog
+    "!modlog": handleModlog,
+    "!warnings": handleModlog
 };
 
 async function handleCommand(sock, msg, ctx) {
@@ -2892,7 +3066,7 @@ async function handleCommand(sock, msg, ctx) {
     }
 
     // ttscss only exists when ENABLE_TTSCSS=1 is set
-    if (name === "!ttscss" && !ttscss.enabled()) {
+    if (name === "!tscss" && !ttscss.enabled()) {
         return false;
     }
 

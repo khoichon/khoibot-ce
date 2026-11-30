@@ -11,6 +11,7 @@ const { reply } = require("./utils.js");
 const mediamod = require("./mediamod.js");
 const { getGroupSetting, setGroupSetting } = require("./config.js");
 const { drunkify } = require("./drunk.js");
+const { keepBrokenCopy } = require("./backup.js");
 
 const modelconfig = {
     summarize: "qwen3:8b",
@@ -362,7 +363,7 @@ const MAX_OLD_MESSAGE_CHARS = 500; // older messages are cut to this before goin
 const DRUNK_BURP_CHANCE = 0.1;
 
 const BASE_PROMPT = "You are a helpful assistant in a WhatsApp group chat. Keep answers short and easy to read on a phone. Use plain text only, no markdown headings or tables.";
-const BOT_INFO = "You are the AI (the ai, not the bot itself!) *inside khoibot*, a WhatsApp bot. Commands start with ! and !help lists them. Besides chatting with you, khoibot can play games (!decrypt, !math, !wordle, !chess, !ttt, !blackjack, !slots), make stickers (!sticker, !ttsticker (text to sticker), !animsticker), summarise text (!summarise), translate (!translate), roast or compliment people (!roast, !compliment), look things up (!wiki, !define, !weather, !scp), send memes (!meme), plot graphs (!plot), and help admins run a group (!mute, !warn, a bad word filter and a link blocker). Only talk about this if someone asks what you or the bot can do, and keep it short. Never invent commands that are not listed here, tell people to do !help instead. Khoibot was made by khoichon, otherwise known as nohciohk and Maxwell.";
+const BOT_INFO = "You are the AI (the ai, not the bot itself!) *inside khoibot*, a WhatsApp bot. Commands start with ! and !help lists them. Besides chatting with you, khoibot can play games (!decrypt, !math, !wordle, !chess, !ttt, !blackjack, !slots), make stickers (!sticker, !ts (text to sticker), !animsticker), summarise text (!summarise), translate (!translate), roast or compliment people (!roast, !compliment), look things up (!wiki, !define, !weather, !scp), send memes (!meme), plot graphs (!plot), and help admins run a group (!mute, !shush, !warn, a bad word filter and a link blocker). Only talk about this if someone asks what you or the bot can do, and keep it short. Never invent commands that are not listed here, tell people to do !help instead. Khoibot was made by khoichon, otherwise known as nohciohk and Maxwell.";
 
 const AI_USAGE = [
     "Usage: !ai <message> to chat. I remember the last 10 messages of the conversation.",
@@ -449,6 +450,7 @@ function loadAiState() {
         }
     } catch (error) {
         if (error.code !== "ENOENT") {
+            keepBrokenCopy(AI_STATE_FILE);
             log.error("ai", "Could not read ai-state.json:", error);
         }
     }
@@ -1564,7 +1566,7 @@ async function guessAccent(text, source = "ai") {
         const [code, score] = stdout.trim().split(" ");
         const language = code === "zh" ? "ch" : code;
         log.info(source, "language guess:", language, score);
-        if (!(Number(score) >= LANGID_MIN_CONFIDENCE)) return DEFAULT_ACCENT;
+        if (!(Number(score) >= LANGID_MIN_CONFIDENCE)) return detectAccent(text);
         return Object.hasOwn(LANGUAGES, language) ? language : DEFAULT_ACCENT;
     } catch (error) {
         log.error(source, "language guess did not work, using the word lists instead:", error.message);

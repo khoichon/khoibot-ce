@@ -5,6 +5,7 @@
 const { Chess } = require("chess.js");
 const sharp = require("sharp");
 const { reply } = require("./utils.js");
+const eggs = require("./eggs.js");
 const { log } = require("./logging.js");
 const { findMove, LEVELS } = require("./chessengine.js");
 
@@ -250,6 +251,7 @@ function create({ gameAllowed, canStartGame, armTimer, clearGameTimers, tag, Gam
 
     async function finishGame(sock, chatId, game, headline, winner) {
         clearGameTimers(game);
+        eggs.event("chessbot", { sock, chatId, when: winner !== null && winner !== undefined && !game.players[winner] && headline.includes("Checkmate") });
         if (chessGames.get(chatId) === game) {
             chessGames.delete(chatId);
         }

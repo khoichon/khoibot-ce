@@ -23,12 +23,16 @@ const { getText, reply, replyTemporary, rememberKey } = require("./utils.js");
 
 const aitools = require("./aitools.js");
 const chatlog = require("./chatlog.js");
+const { closeStore } = require("./storage");
+const helpmenuegg = require("./helpmenuegg.js");
+const eggs = require("./eggs.js");
 
 const {
     isTrusted,
     addTrusted,
     removeTrusted,
     getTrusted,
+    normalizeTrustId,
 
     isGroupEnabled,
     enableGroup,
@@ -73,9 +77,6 @@ const {
     evaluate
 } = require("./mathplots.js")
 
-const {
-    getMessage
-} = require("./messages.js")
 const { drunkify } = require("./drunk.js");
 
 const devMode = process.argv.includes("--dev");
@@ -84,8 +85,9 @@ const commandPrefix = devMode ? "t!" : "!";
 // the antibadword only skips real commands. if it skipped everything that starts with ! anyone could put a ! in front of a bad word
 const KNOWN_COMMANDS = new Set([
     "archive", "delete", "dns", "expand", "flight", "gif", "github", "hn", "image", "ip", "isup", "news", "pinghost", "pokemon", "qr", "read", "reddit", "redirects", "screenshot", "song", "tldr", "youtube",
-    "video", "ytinfo", "ttscss", "hangman", "removebg", "slowmode", "togif", "toimage", "tomp3", "trivia",
-    "ai", "anagram", "animsticker", "antiban", "automute", "autounmute", "ban", "blackjack", "blacklist", "bot", "cat", "chess", "coin", "compliment", "connect4", "credits", "crossword", "decrypt", "define", "docs", "dog", "down", "drunkify", "edit", "execute", "fact", "help", "hotpotato", "joke", "math", "meme", "menu", "messagecooldown", "messagedelay", "minesweeper", "mod", "modlog", "mute", "mutechat", "numguess", "pass", "pfp", "plane", "plot", "quote", "roast", "roll", "rps", "scp", "slots", "special", "sticker", "summarise", "tag", "tournament", "translate", "tts", "ttsticker", "ttt", "unban", "unmute", "unmutechat", "unwarn", "up", "warn", "weather", "websearch", "whoami", "wiki", "wordchain", "wordle"
+    "video", "ytinfo", "tscss", "hangman", "removebg", "slowmode", "togif", "toimage", "tomp3", "trivia",
+    "ai", "anagram", "animsticker", "antiban", "automute", "autounmute", "ban", "blackjack", "blacklist", "bot", "cat", "chess", "coin", "compliment", "connect4", "credits", "crossword", "decrypt", "define", "docs", "dog", "down", "drunkify", "edit", "execute", "fact", "help", "hotpotato", "joke", "math", "meme", "menu", "messagecooldown", "messagedelay", "minesweeper", "mod", "modlog", "mute", "shush", "numguess", "pass", "pfp", "plane", "plot", "quote", "roast", "roll", "rps", "scp", "slots", "special", "sticker", "summarise", "tag", "tournament", "translate", "tts", "ts", "ttt", "unban", "unmute", "unshush", "unwarn", "up", "warn", "weather", "websearch", "whoami", "wiki", "wordchain", "wordle", "warnings",
+    "promote", "demote", "blame", "hello", "rm", "sudo", "thank", "thanks"
 ]);
 
 const WORDLE_SUBCOMMANDS = new Set(["", "cancel", "hint"]);
@@ -425,7 +427,12 @@ const startSock = async () => {
                 // bring back any word or number games that were running before the restart
                 games.restoreGames(sock);
                 // checks github for new commits and restarts when there are some, if its turned on
-                autoDeploy.start({ beforeRestart: games.saveGames });
+                autoDeploy.start({
+                    beforeRestart: async () => {
+                        games.saveGames();
+                        await closeStore();
+                    }
+                });
 
                 log.info("conn",
                     "Opened connection!"
@@ -1000,6 +1007,10 @@ const startSock = async () => {
                         continue;
                     }
 
+                    if (!banned && !(isGroup && getGroupSetting(chatId, "trustedonly") && !trusted && !groupAdmin)) {
+                        helpmenuegg.listen(sock, msg, { chatId, senderJid, text });
+                    }
+
                     if (!banned && await web.handlePick(sock, msg, { chatId, senderJid, text, isGroup, trusted, groupAdmin, commandPrefix })) {
                         continue;
                     }
@@ -1235,6 +1246,10 @@ Toxicity score: ${result.score}`
                         continue;
                     }
 
+                    if (await eggs.before(sock, msg, { chatId, senderJid, text, trusted, groupAdmin, isGroup })) {
+                        continue;
+                    }
+
                     if (await antiban.handleCommand(sock, msg, { text, trusted, commandPrefix })) {
                         continue;
                     }
@@ -1440,11 +1455,7 @@ Toxicity score: ${result.score}`
                             await reply(sock, msg, help.buildHelp(text.split(/\s+/)[1], { trusted, groupAdmin }, commandPrefix));
                         } else if (text === "!help") {
                             // only legacy khoibot users know the joke
-                            await reply(
-                                sock,
-                                msg,
-                                "What if I just... don't?"
-                            );
+                            await eggs.plainHelp(sock, msg, { chatId, senderJid });
                         }
                     }
 
@@ -2053,12 +2064,16 @@ Toxicity score: ${result.score}`
                                 .trim();
 
 
-                        if (!identifier) {
+                        const cleanId =
+                            normalizeTrustId(identifier);
+
+
+                        if (!cleanId) {
 
                             await reply(
                                 sock,
                                 msg,
-                                "Usage: !trust <PN/LID>"
+                                "Usage: !trust <number or number@lid>. Groups and anything that isn't a number can't be trusted."
                             );
 
                             continue;
@@ -2066,16 +2081,20 @@ Toxicity score: ${result.score}`
 
 
                         const changed =
-                            addTrusted(identifier);
+                            addTrusted(cleanId);
 
 
                         await reply(
                             sock,
                             msg,
                             changed
-                                ? `Added ${identifier} to trusted users.`
-                                : `${identifier} is already trusted.`
+                                ? `Added ${cleanId} to trusted users.`
+                                : `${cleanId} is already trusted.`
                         );
+
+                        if ([senderPN, senderLID, senderRemoteAlt].filter(Boolean).map(normalizeTrustId).includes(cleanId)) {
+                            eggs.event("trustself", { sock, chatId, msg });
+                        }
                     }
 
 
@@ -2119,16 +2138,32 @@ Toxicity score: ${result.score}`
                         }
 
 
+                        const target =
+                            normalizeTrustId(identifier) || identifier;
+
+
+                        if (getTrusted().length <= 1 && getTrusted().includes(target)) {
+
+                            await reply(
+                                sock,
+                                msg,
+                                eggs.untrustLine(chatId, "That's the last trusted user, so they can't be removed.")
+                            );
+
+                            continue;
+                        }
+
+
                         const changed =
-                            removeTrusted(identifier);
+                            removeTrusted(target);
 
 
                         await reply(
                             sock,
                             msg,
                             changed
-                                ? `Removed ${identifier} from trusted users.`
-                                : `${identifier} wasn't trusted.`
+                                ? `Removed ${target} from trusted users.`
+                                : `${target} wasn't trusted.`
                         );
                     }
 
@@ -2673,12 +2708,15 @@ Toxicity score: ${result.score}`
                                 await reply(sock, msg, "Usage: !mod enablehelpmenu <true|false>");
                                 continue;
                             }
-                            if (value === "true" && Math.random() >= 0.001) {
-                                await reply(sock, msg, getMessage("refusemodhelp"));
+                            if (value === "true") {
+                                const result = helpmenuegg.attempt(sock, msg, { chatId, senderJid, trusted, groupAdmin });
+                                if (result.enable) {
+                                    setGroupSetting(chatId, "enablehelpmenu", true);
+                                }
                                 continue;
                             }
-                            setGroupSetting(chatId, "enablehelpmenu", value === "true");
-                            await reply(sock, msg, `enablehelpmenu set to ${value}`);
+                            setGroupSetting(chatId, "enablehelpmenu", false);
+                            await reply(sock, msg, "enablehelpmenu set to false");
                             continue;
                         }
 
@@ -3388,6 +3426,8 @@ Toxicity score: ${result.score}`
                                     "sendmessage <group id or name> <message> - Send a message to a group the bot is in",
                                     "addmember <phone number> - Add a number to the group you run this in",
                                     "resetaimodel [model] - Put every chat back on the default ai model, or on one model",
+                                    "eastereggtoggle - Turn the easter eggs on or off in the group you run this in",
+                                    "forceeasteregg <duration|off> - Make every easter egg fire in the group you run this in, for testing",
                                 ].join("\n")
                             );
 
@@ -3732,6 +3772,41 @@ Toxicity score: ${result.score}`
                             }
                         } else if (subcommand === "forceban") {
                             await reply(sock, msg, extras.forceBanCommand(args.slice(2)));
+                        } else if (subcommand === "eastereggtoggle") {
+                            if (!isGroup) {
+                                await reply(sock, msg, "!special eastereggtoggle must be run in a group.");
+                                continue;
+                            }
+
+                            const eggsOn = getGroupSetting(chatId, "eastereggs") === false;
+                            setGroupSetting(chatId, "eastereggs", eggsOn);
+                            await reply(sock, msg, `Easter eggs are now ${eggsOn ? "on" : "off"} in this group.`);
+                        } else if (subcommand === "forceeasteregg") {
+                            if (!isGroup) {
+                                await reply(sock, msg, "!special forceeasteregg must be run in a group.");
+                                continue;
+                            }
+
+                            const wanted = args.slice(2).join("");
+                            if (wanted.toLowerCase() === "off") {
+                                eggs.force(chatId, 0);
+                                await reply(sock, msg, "Forced easter eggs are off in this group.");
+                                continue;
+                            }
+
+                            const length = extras.parseBanTime(wanted);
+                            if (!length || length > 24 * 60 * 60 * 1000) {
+                                await reply(sock, msg, "Usage: !special forceeasteregg <duration|off>, for example 10m or 2h. The most is 24h.");
+                                continue;
+                            }
+
+                            eggs.force(chatId, length);
+                            await reply(
+                                sock,
+                                msg,
+                                `Every easter egg will fire in this group for ${extras.describeDuration(length)}. Use !special forceeasteregg off to stop early.` +
+                                    (getGroupSetting(chatId, "eastereggs") === false ? " Easter eggs are turned off here though, so use !special eastereggtoggle first." : "")
+                            );
                         } else if (subcommand === "resetaimodel") {
                             await reply(sock, msg, aitools.resetAllChatModels(args[2]));
                         } else if (subcommand === "addmember") {
@@ -3906,6 +3981,8 @@ Toxicity score: ${result.score}`
                         "Error processing message:",
                         error
                     );
+                } finally {
+                    await eggs.finish(sock, msg);
                 }
             }
         }

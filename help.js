@@ -49,8 +49,8 @@ const CATEGORIES = [
         commands: [
             { name: "translate", level: "all" },
             { name: "tts", level: "all" },
-            { name: "ttsticker", level: "all" },
-            { name: "ttscss", level: "all" },
+            { name: "ts", level: "all" },
+            { name: "tscss", level: "all" },
             { name: "edit", level: "all" },
             { name: "coin", level: "all" },
             { name: "roll", level: "all" },
@@ -121,16 +121,19 @@ const CATEGORIES = [
             { name: "warn", level: "admin" },
             { name: "slowmode", level: "admin" },
             { name: "modlog", level: "admin" },
+            { name: "warnings", level: "admin" },
             { name: "unwarn", level: "admin" },
             { name: "ban", level: "admin" },
             { name: "unban", level: "admin" },
+            { name: "shush", level: "admin" },
+            { name: "unshush", level: "admin" },
             { name: "mute", level: "admin" },
             { name: "unmute", level: "admin" },
-            { name: "mutechat", level: "admin" },
-            { name: "unmutechat", level: "admin" },
             { name: "automute", level: "admin" },
             { name: "autounmute", level: "admin" },
             { name: "execute", level: "admin" },
+            { name: "promote", level: "admin" },
+            { name: "demote", level: "admin" },
             { name: "delete", level: "admin" },
             { name: "tag", level: "admin" },
             { name: "mod", level: "admin" },
@@ -237,13 +240,13 @@ const DETAILS = {
         about: "Reads text out loud as a voice note with Fish Audio. Pick an accent or language first if you want, otherwise it works out the language itself. Add -local at the end to use the voice on the bot's machine instead.",
         usage: ["tts [accent or language] <text> [-local]", "tts ja <english text> (english said with a japanese accent, the english is turned into katakana first)", "tts ja <text> -asis (reads the text as it is with the local piper voice)", "tts (as a reply to a message)"],
     },
-    ttsticker: {
+    ts: {
         about: "Draws text on a sticker. Run it on its own to see the fonts and options.",
-        usage: ["ttsticker [font] <text>", "ttsticker (as a reply to a message)"],
+        usage: ["ts [font] <text>", "ts (as a reply to a message)"],
     },
-    ttscss: {
+    tscss: {
         about: "Draws text on a sticker with your own css, so it can look however you want. Run it on its own for an example. You can save a default style for yourself.",
-        usage: ["ttscss <text> | <css>", "ttscss <text> [-css <css>] [-bg <background>] [-clr <color>] [-size <number>]", "ttscss save <flags>", "ttscss reset", "ttscss show"]
+        usage: ["tscss <text> | <css>", "tscss <text> [-css <css>] [-bg <background>] [-clr <color>] [-size <number>]", "tscss save <flags>", "tscss reset", "tscss show"]
     },
     edit: {
         about: "Edits an image or sticker with crop, cut, draw and text. Run it on its own for the full help.",
@@ -434,8 +437,8 @@ const DETAILS = {
         usage: ["flight <flight number>"],
     },
     song: {
-        about: "Sends a song as an mp3 (30 minutes and 50 MB max). Give it some words and it lists 5 youtube matches, then just reply with a number from 1 to 5 (no command) or cancel, or give it a youtube link. A mod can turn it off with !mod downloadmedia.",
-        usage: ["song <youtube link or search>"],
+        about: "Sends a song as an mp3 (30 minutes and 50 MB max). Give it some words and it lists 5 youtube matches, then just reply with a number from 1 to 5 (no command) or cancel, or give it a youtube, instagram or tiktok link. A mod can turn it off with !mod downloadmedia.",
+        usage: ["song <youtube, instagram or tiktok link, or search>"],
     },
     warn: {
         about: "Gives someone a warning.",
@@ -444,6 +447,10 @@ const DETAILS = {
     modlog: {
         about: "Lists the warnings and mutes in the group, or one person's.",
         usage: ["modlog", "modlog <@user|number>"],
+    },
+    warnings: {
+        about: "Same as modlog, but the list also shows the reason for each warning. Add a person to see just theirs.",
+        usage: ["warnings", "warnings <@user|number>"],
     },
     unwarn: {
         about: "Takes a warning off someone. Add all to clear them.",
@@ -457,21 +464,21 @@ const DETAILS = {
         about: "Lets the bot listen to someone again.",
         usage: ["unban [@user|number]"],
     },
+    shush: {
+        about: "Deletes everything someone sends until you unshush them, for a set time if you want. A reason is needed.",
+        usage: ["shush [duration] <@user|number> <reason>"],
+    },
+    unshush: {
+        about: "Stops deleting someone's messages.",
+        usage: ["unshush <@user|number>"],
+    },
     mute: {
-        about: "Deletes everything someone sends until you unmute them, for a set time if you want. A reason is needed.",
-        usage: ["mute [duration] <@user|number> <reason>"],
+        about: "Locks the group so only admins can talk, for a set time if you want.",
+        usage: ["mute [duration]"],
     },
     unmute: {
-        about: "Stops deleting someone's messages.",
-        usage: ["unmute <@user|number>"],
-    },
-    mutechat: {
-        about: "Locks the group so only admins can talk, for a set time if you want.",
-        usage: ["mutechat [duration]"],
-    },
-    unmutechat: {
         about: "Unlocks the group.",
-        usage: ["unmutechat"],
+        usage: ["unmute"],
     },
     automute: {
         about: "Mutes the group on a schedule.",
@@ -484,6 +491,14 @@ const DETAILS = {
     execute: {
         about: "Kicks someone out of the group.",
         usage: ["execute <@user|number>"],
+    },
+    promote: {
+        about: "Makes people group admins. List as many as you like, up to 10 at a time. The bot has to be an admin.",
+        usage: ["promote <@user|number>", "promote @user @user @user", "promote (as a reply)"],
+    },
+    demote: {
+        about: "Takes group admin away from people. List as many as you like, up to 10 at a time. The bot has to be an admin, and the group owner can't be demoted.",
+        usage: ["demote <@user|number>", "demote @user @user @user", "demote (as a reply)"],
     },
     delete: {
         about: "Deletes the last few messages in the group, whoever sent them. Reply to a message with it to delete just that one. The bot has to be an admin.",
@@ -522,8 +537,8 @@ const DETAILS = {
         usage: ["ytinfo <youtube link>"],
     },
     video: {
-        about: "Sends a youtube video as an mp4 (10 minutes and 40 MB max, 480p at most). Give it a link, or some words and it lists 5 matches, then just reply with a number from 1 to 5 (no command) or cancel. A mod can turn it off with !mod downloadmedia.",
-        usage: ["video <youtube link or search>"],
+        about: "Sends a youtube, instagram or tiktok video as an mp4 (10 minutes and 40 MB max, and youtube videos are 480p at most). Give it a link, or some words and it lists 5 matches, then just reply with a number from 1 to 5 (no command) or cancel. A mod can turn it off with !mod downloadmedia.",
+        usage: ["video <youtube, instagram or tiktok link, or search>"],
     },
     toimage: {
         about: "Turns a sticker into a normal picture.",
