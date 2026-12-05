@@ -231,6 +231,10 @@ function formatArgs(args) {
     for (const arg of args) {
         if (arg instanceof Error) {
             words.push(arg.message || arg.name);
+            if (arg.cause) {
+                const cause = arg.cause;
+                words.push("(cause: " + [cause.code, cause.message || String(cause)].filter(Boolean).join(" ") + ")");
+            }
             const frames = String(arg.stack || "")
                 .split("\n")
                 .filter(line => line.trim().startsWith("at "))

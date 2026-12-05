@@ -363,7 +363,7 @@ const MAX_OLD_MESSAGE_CHARS = 500; // older messages are cut to this before goin
 const DRUNK_BURP_CHANCE = 0.1;
 
 const BASE_PROMPT = "You are a helpful assistant in a WhatsApp group chat. Keep answers short and easy to read on a phone. Use plain text only, no markdown headings or tables.";
-const BOT_INFO = "You are the AI (the ai, not the bot itself!) *inside khoibot*, a WhatsApp bot. Commands start with ! and !help lists them. Besides chatting with you, khoibot can play games (!decrypt, !math, !wordle, !chess, !ttt, !blackjack, !slots), make stickers (!sticker, !ts (text to sticker), !animsticker), summarise text (!summarise), translate (!translate), roast or compliment people (!roast, !compliment), look things up (!wiki, !define, !weather, !scp), send memes (!meme), plot graphs (!plot), and help admins run a group (!mute, !shush, !warn, a bad word filter and a link blocker). Only talk about this if someone asks what you or the bot can do, and keep it short. Never invent commands that are not listed here, tell people to do !help instead. Khoibot was made by khoichon, otherwise known as nohciohk and Maxwell.";
+const BOT_INFO = "You are the AI (the ai, not the bot itself!) *inside khoibot*, a WhatsApp bot. Commands start with ! and !help lists them. Besides chatting with you (!ai can also draw pictures with !ai imagine, describe a picture with !ai describeimage, read the text in a picture with !ai witt, write stories and answer as a voice note with the -voice flag, at the end of the !ai prompt), khoibot can play games (!blackjack, !slots, !chess, !ttt, !connect4, !rps, !wordle, !wordchain, !hangman, !trivia, !minesweeper, !crossword, !numguess, !anagram, !decrypt, !math, !hotpotato), make stickers (!sticker, !ts (to sticker), !animsticker), convert media (!toimage, !togif, !tomp3), download songs and videos (!song, !video), summarise text (!summarise, !tldr), translate (!translate), roast or compliment people (!roast, !compliment), look things up (!wiki, !define, !weather, !scp, !websearch, !news, !flight, !plane, !pokemon), send memes, pictures and gifs (!meme, !image, !gif), plot graphs (!plot), and help admins run a group (!warn, !ban, !slowmode, !mute to mute/lock the whole chat, !shush to mute one person, a bad word filter and a link blocker). Only talk about this if someone asks what you or the bot can do, and keep it short. Never invent commands that are not listed here, tell people to do !help instead. Khoibot was made by khoichon, otherwise known as nohciohk, and Maxwell.";
 
 const AI_USAGE = [
     "Usage: !ai <message> to chat. I remember the last 10 messages of the conversation.",
@@ -404,6 +404,8 @@ const busyChats = new Set();
 
 const AI_STATE_FILE = path.join(__dirname, "ai-state.json");
 
+let imagegenOn = false;
+
 // The personality and the conversations are saved here so a restart or a deploy
 // does not wipe them. Conversations that already timed out are left out.
 function saveAiState() {
@@ -418,7 +420,7 @@ function saveAiState() {
             }
         }
         const temp = `${AI_STATE_FILE}.tmp`;
-        const data = { personalities: Object.fromEntries(personalities), models: Object.fromEntries(chatModels), history };
+        const data = { personalities: Object.fromEntries(personalities), models: Object.fromEntries(chatModels), history, imagegen: imagegenOn };
         fs.writeFileSync(temp, JSON.stringify(data, null, 2), "utf8");
         fs.renameSync(temp, AI_STATE_FILE);
     } catch (error) {
@@ -429,6 +431,7 @@ function saveAiState() {
 function loadAiState() {
     try {
         const saved = JSON.parse(fs.readFileSync(AI_STATE_FILE, "utf8"));
+        imagegenOn = saved?.imagegen === true;
         for (const [chatId, text] of Object.entries(saved?.personalities || {})) {
             if (typeof text === "string" && text) {
                 personalities.set(chatId, text);
@@ -489,11 +492,10 @@ function getHistory(chatId) {
 function buildMessages(chatId, history, prompt, onDesktop, context, grounding) {
     const personality = personalities.get(chatId);
     const messages = [];
-    const asksAboutBot = /\bbot\b|khoibot|command|feature|what can you do|!\w/i.test(prompt);
     if (personality) {
         messages.push({
             role: "system",
-            content: `${personality}\n\n${asksAboutBot ? BOT_INFO : ""}\n\nYou are replying in a WhatsApp group chat. Keep answers short, plain text only, no markdown. Stay in this personality in every reply and never break character.`
+            content: `${personality}\n\n${BOT_INFO}\n\nYou are replying in a WhatsApp group chat. Keep answers short, plain text only, no markdown. Stay in this personality in every reply and never break character.`
         });
     } else {
         messages.push({ role: "system", content: BASE_PROMPT });
@@ -811,8 +813,6 @@ async function askDesktop(system, prompt, timeoutMs = 20 * 1000) {
 // ----------------------------------------------------
 // draws pictures with stable diffusion webui on the desktop. the pi cant do this itself, it would take about a week per image
 const imagineConfig = {
-    // needs ENABLE_AI_IMAGINE=1 and the desktop address, otherwise the command says its not enabled
-    enabled: process.env.ENABLE_AI_IMAGINE === "1",
     host: (process.env.DESKTOP_IMAGINE_HOST || "").replace(/\/+$/, ""),
     steps: Number(process.env.IMAGINE_STEPS) || 20,
     width: Number(process.env.IMAGINE_WIDTH) || 512,
@@ -830,8 +830,9 @@ const IMAGINE_NEGATIVE = "nsfw, nudity, gore, blood, text, watermark, low qualit
 let imagineBusy = false;
 
 // fetch that gives up after a while instead of hanging forever
-async function fetchWithTimeout(url, options, ms) {
-    return fetch(url, { ...options, signal: AbortSignal.timeout(ms) });
+async function fetchWithTimeout(url, options, ms, cancel) {
+    const timeout = AbortSignal.timeout(ms);
+    return fetch(url, { ...options, signal: cancel ? AbortSignal.any([timeout, cancel]) : timeout });
 }
 
 // ping the desktop first, if its off we say so straight away instead of leaving people hanging
@@ -1001,7 +1002,7 @@ async function toJpeg(image) {
     }
 }
 
-async function generateWithOvh(prompt) {
+async function generateWithOvh(prompt, size, cancel) {
     const headers = { "Content-Type": "application/json", Accept: "application/octet-stream" };
     if (process.env.OVH_AI_TOKEN) {
         headers.Authorization = `Bearer ${process.env.OVH_AI_TOKEN}`;
@@ -1009,7 +1010,8 @@ async function generateWithOvh(prompt) {
     const response = await fetchWithTimeout(
         "https://stable-diffusion-xl.endpoints.kepler.ai.cloud.ovh.net/api/text2image",
         { method: "POST", headers, body: JSON.stringify({ prompt, negative_prompt: IMAGINE_NEGATIVE }) },
-        IMAGINE_API_TIMEOUT_MS
+        IMAGINE_API_TIMEOUT_MS,
+        cancel
     );
     if (!response.ok) {
         throw new Error(`ovh answered ${response.status}: ${await readFailure(response)}`);
@@ -1023,7 +1025,7 @@ const HORDE_POLL_MS = 4000;
 const MAX_HORDE_RESULT_BYTES = Math.ceil(MAX_IMAGINE_API_BYTES * 4 / 3) + 64 * 1024;
 const HORDE_SIZES = { wide: { width: 640, height: 448 }, tall: { width: 448, height: 640 } };
 
-async function generateWithHorde(prompt, sizeName) {
+async function generateWithHorde(prompt, sizeName, cancel) {
     const size = HORDE_SIZES[sizeName] || { width: 512, height: 512 };
     const headers = { "Content-Type": "application/json", apikey: process.env.HORDE_API_KEY || "0000000000", "Client-Agent": "khoibot:1:khoichon" };
     const start = await fetchWithTimeout(`${HORDE_URL}/generate/async`, {
@@ -1036,7 +1038,7 @@ async function generateWithHorde(prompt, sizeName) {
             censor_nsfw: true,
             r2: false
         })
-    }, 15000);
+    }, 15000, cancel);
     if (!start.ok) {
         throw new Error(`the horde answered ${start.status}: ${await readFailure(start)}`);
     }
@@ -1049,7 +1051,7 @@ async function generateWithHorde(prompt, sizeName) {
         const giveUpAt = Date.now() + HORDE_WAIT_MS;
         while (Date.now() < giveUpAt) {
             await new Promise(resolve => setTimeout(resolve, HORDE_POLL_MS));
-            const check = await fetchWithTimeout(`${HORDE_URL}/generate/check/${id}`, { headers }, 10000);
+            const check = await fetchWithTimeout(`${HORDE_URL}/generate/check/${id}`, { headers }, 10000, cancel);
             if (!check.ok) {
                 throw new Error(`the horde check answered ${check.status}: ${await readFailure(check)}`);
             }
@@ -1060,7 +1062,7 @@ async function generateWithHorde(prompt, sizeName) {
             if (!state.done) {
                 continue;
             }
-            const result = await fetchWithTimeout(`${HORDE_URL}/generate/status/${id}`, { headers }, 30000);
+            const result = await fetchWithTimeout(`${HORDE_URL}/generate/status/${id}`, { headers }, 30000, cancel);
             if (!result.ok) {
                 throw new Error(`the horde result answered ${result.status}: ${await readFailure(result)}`);
             }
@@ -1087,11 +1089,11 @@ const ONLINE_GENERATORS = [
     ["shizo", generateWithApi]
 ];
 
-async function generateWithApi(prompt) {
+async function generateWithApi(prompt, size, cancel) {
     const url = new URL(imagineConfig.apiUrl);
     url.searchParams.set("apikey", imagineConfig.apiKey);
     url.searchParams.set("query", prompt);
-    const response = await fetchWithTimeout(url, {}, IMAGINE_API_TIMEOUT_MS);
+    const response = await fetchWithTimeout(url, {}, IMAGINE_API_TIMEOUT_MS, cancel);
     if (!response.ok) {
         throw new Error(`the image api answered ${response.status}: ${await readFailure(response)}`);
     }
@@ -1106,28 +1108,53 @@ async function generateWithApi(prompt) {
     return image;
 }
 
+async function generateOnline(prompt, size) {
+    const stop = new AbortController();
+    try {
+        return await Promise.any(ONLINE_GENERATORS.map(async ([name, generate]) => {
+            try {
+                const image = await generate(prompt, size, stop.signal);
+                return { image, sized: name === "horde" };
+            } catch (error) {
+                if (!stop.signal.aborted) {
+                    log.error("ai", `The ${name} image generator failed:`, error);
+                }
+                throw error;
+            }
+        }));
+    } catch {
+        return null;
+    } finally {
+        stop.abort();
+    }
+}
+
+function imagegenCommand(option) {
+    const wanted = String(option || "").toLowerCase();
+    if (wanted === "true" || wanted === "on") {
+        imagegenOn = true;
+    } else if (wanted === "false" || wanted === "off") {
+        imagegenOn = false;
+    } else if (wanted === "toggle") {
+        imagegenOn = !imagegenOn;
+    } else if (wanted) {
+        return "Usage: !special imagegen <true|false|toggle>";
+    } else {
+        return `Image generation is ${imagegenOn ? "on" : "off"}. Use !special imagegen <true|false|toggle> to change it.`;
+    }
+    saveAiState();
+    return `Image generation is now ${imagegenOn ? "on" : "off"}.`;
+}
+
 // argument is whatever comes after "!ai imagine". it replies by itself since the answer is a picture, not text
-async function handleImagine(sock, msg, { chatId, trusted, argument }) {
+async function handleImagine(sock, msg, { argument }) {
     const text = argument.trim();
-    if (!imagineConfig.enabled) {
-        await reply(sock, msg, "Image generation is not enabled on this bot.");
+    if (!imagegenOn) {
+        await reply(sock, msg, "Image generation is turned off right now.");
         return;
     }
-
-    // only trusted people can flip it, and it is saved per chat so a restart keeps it
     if (text.toLowerCase() === "toggle") {
-        if (!trusted) {
-            await reply(sock, msg, "Only trusted users can turn image generation on or off.");
-            return;
-        }
-        const next = !getGroupSetting(chatId, "aiImagine");
-        setGroupSetting(chatId, "aiImagine", next);
-        await reply(sock, msg, next ? "Image generation is now on in this chat." : "Image generation is now off in this chat.");
-        return;
-    }
-
-    if (!getGroupSetting(chatId, "aiImagine")) {
-        await reply(sock, msg, "Image generation is turned off in this chat. A trusted user can turn it on with !ai imagine toggle.");
+        await reply(sock, msg, "Image generation is turned on or off for the whole bot. A trusted user can enable it with !special imagegen.");
         return;
     }
     // options go after the prompt, so we split them off before checking anything else
@@ -1164,14 +1191,10 @@ async function handleImagine(sock, msg, { chatId, trusted, argument }) {
         let image = null;
         let sized = false;
         if (useApi) {
-            for (const [name, generate] of ONLINE_GENERATORS) {
-                try {
-                    image = await generate(fullPrompt, parsed.size);
-                    sized = name === "horde";
-                    break;
-                } catch (error) {
-                    log.error("ai", `The ${name} image generator failed:`, error);
-                }
+            const online = await generateOnline(fullPrompt, parsed.size);
+            if (online) {
+                image = online.image;
+                sized = online.sized;
             }
         }
         if (!image && useLocal) {
@@ -1759,4 +1782,4 @@ function takeVoiceFlagFrom(text) {
     return { prompt: before + " " + after, accent: "auto", empty: !(before + after).trim() };
 }
 
-module.exports = { handleDescribeImage, summarizeText, writeLine, handleAi, askDesktop, handleImagine, translateText, resetAllChatModels, handleWitt, voiceNote, textToSpeech, takeVoiceFlag };
+module.exports = { handleDescribeImage, summarizeText, writeLine, handleAi, askDesktop, handleImagine, imagegenCommand, translateText, resetAllChatModels, handleWitt, voiceNote, textToSpeech, takeVoiceFlag };

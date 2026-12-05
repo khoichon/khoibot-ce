@@ -38,7 +38,6 @@ const AFTER = {
     toimage: { every: 100, lines: ["converted, don't ask me again."], group: "convert" },
     togif: { every: 100, lines: ["converted, don't ask me again."], group: "convert" },
     tomp3: { every: 100, lines: ["converted, don't ask me again."], group: "convert" },
-    removebg: { every: 100, lines: ["background removed, problems remain."] },
     credits: { every: 20, lines: ["and you, for reading the credits."] },
     unwarn: { every: 100, lines: ["forgiven, but not forgotten."], staff: true },
     unban: { every: 100, lines: ["back from the void."], staff: true },

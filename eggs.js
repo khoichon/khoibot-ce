@@ -9,8 +9,8 @@ const COOLDOWN_MS = 10 * 1000;
 const HELP_WINDOW_MS = 2 * 60 * 1000;
 const HELP_QUIET_MS = 30 * 1000;
 const HELP_REPEATS = 3;
-const HELP_VOICE = 0.3;
-const HELP_POOL = 0.2;
+const HELP_VOICE = 0.1;
+const HELP_POOL = 0.6;
 const BLACKJACK_WINS = 2;
 const BLACKJACK_QUIET_MS = 60 * 1000;
 const WHOAMI_USES = 50;
@@ -475,7 +475,7 @@ async function before(sock, msg, { chatId, senderJid, text, trusted, groupAdmin,
         }
 
         const entry = data.AFTER[cmd];
-        if (entry && (!entry.staff || trusted || groupAdmin) && !(cmd === "mod" && lowered.startsWith("enablehelpmenu")) && rare(chatId, entry.every) && extraAllowed(chatId)) {
+        if (entry && (!entry.staff || trusted || groupAdmin) && !(cmd === "mod" && lowered.startsWith("helpmenutoggle")) && rare(chatId, entry.every) && extraAllowed(chatId)) {
             queue(msg, pick(entry.lines));
         }
         return false;

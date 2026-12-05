@@ -14,11 +14,10 @@ const execFileAsync = promisify(execFile);
 
 const MAX_INPUT_BYTES = 20 * 1024 * 1024;
 const FFMPEG_TIMEOUT_MS = 60 * 1000;
-const REMBG_TIMEOUT_MS = 2 * 60 * 1000;
 const MAX_GIF_SECONDS = 10;
 const MAX_MP3_SECONDS = 600;
 
-const busy = { togif: false, tomp3: false, removebg: false };
+const busy = { togif: false, tomp3: false };
 
 class UserError extends Error { }
 
@@ -74,7 +73,7 @@ async function download(sock, media) {
     const stream = await downloadMediaMessage(
         media.wrapped,
         "stream",
-        {},
+        { host: "mmg.whatsapp.net" },
         { logger: silentLogger, reuploadRequest: sock.updateMediaMessage }
     );
     const chunks = [];
@@ -225,47 +224,10 @@ async function handleToMp3(sock, msg, ctx) {
     }
 }
 
-async function handleRemoveBg(sock, msg, ctx) {
-    const media = repliedMedia(msg);
-    if (!media || (media.kind !== "image" && media.kind !== "sticker")) {
-        return reply(sock, msg, `Reply to a picture with ${ctx.commandPrefix}removebg.`);
-    }
-    if (busy.removebg) {
-        return reply(sock, msg, "I am still working on another picture. Please wait a moment.");
-    }
-
-    busy.removebg = true;
-    try {
-        const sharp = require("sharp");
-        const source = await download(sock, media);
-        const cutout = await withTempDir(async dir => {
-            const input = path.join(dir, "input.png");
-            const output = path.join(dir, "output.png");
-            await sharp(source, { limitInputPixels: MAX_INPUT_PIXELS })
-                .rotate()
-                .resize({ width: 1500, height: 1500, fit: "inside", withoutEnlargement: true })
-                .png()
-                .toFile(input);
-            await runTool(process.env.REMBG_PATH || "rembg", ["i", input, output], REMBG_TIMEOUT_MS, "rembg is not installed on the bot's machine yet.");
-            return fs.promises.readFile(output);
-        });
-
-        await sock.sendMessage(
-            msg.key.remoteJid,
-            { document: cutout, mimetype: "image/png", fileName: "removebg.png" },
-            { quoted: msg }
-        );
-    } finally {
-        busy.removebg = false;
-    }
-}
-
-
 const COMMANDS = {
     "!toimage": handleToImage,
     "!togif": handleToGif,
-    "!tomp3": handleToMp3,
-    "!removebg": handleRemoveBg
+    "!tomp3": handleToMp3
 };
 
 async function handleCommand(sock, msg, ctx) {

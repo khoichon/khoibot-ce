@@ -6,6 +6,7 @@ const crypto = require("node:crypto");
 const { downloadMediaMessage, normalizeMessageContent } = require("baileys");
 const sharp = require("sharp");
 const { isImageBad } = require("./moderation.js");
+const { log } = require("./logging.js");
 
 // the vision models eat a lot of ram, so the api only loads them when BADWORD_VISION is 1
 // and the bot only sends pictures when the same switch is on
@@ -71,7 +72,7 @@ async function downloadCapped(sock, media) {
     const stream = await downloadMediaMessage(
         media.wrapped,
         "stream",
-        {},
+        { host: "mmg.whatsapp.net" },
         { logger: silentLogger, reuploadRequest: sock.updateMediaMessage }
     );
     const chunks = [];
@@ -139,17 +140,25 @@ async function checkMessage(sock, msg, threshold = 0.9) {
     }
 }
 
+function findContext(content) {
+    if (!content) {
+        return null;
+    }
+    for (const value of Object.values(content)) {
+        if (value && typeof value === "object" && value.contextInfo) {
+            return value.contextInfo;
+        }
+    }
+    return null;
+}
+
 // finds the picture for !ai describeimage. it is either in the message itself (a picture with the command as its caption)
-// or in the message that was replied to. gives back { buffer, kind } as a normal sized jpeg, or null when there is no picturet
+// or in the message that was replied to. gives back { buffer, kind } as a normal sized jpeg, or null when there is no picture
 async function getPicture(sock, msg, ownOnly) {
     const candidates = [msg];
 
     const content = normalizeMessageContent(msg.message);
-    const context = content && (
-        (content.extendedTextMessage && content.extendedTextMessage.contextInfo) ||
-        (content.imageMessage && content.imageMessage.contextInfo) ||
-        (content.videoMessage && content.videoMessage.contextInfo)
-    );
+    const context = findContext(content);
     if (!ownOnly && context && context.quotedMessage) {
         candidates.push({
             key: { remoteJid: msg.key.remoteJid, id: context.stanzaId, participant: context.participant, fromMe: false },
@@ -179,6 +188,10 @@ async function getPicture(sock, msg, ownOnly) {
         return { buffer, kind: media.kind };
     }
 
+    if (!ownOnly) {
+        const keysOf = (m) => Object.keys(normalizeMessageContent(m) || {}).join(",") || "nothing";
+        log.info("ai", "No picture found. message has: " + keysOf(msg.message) + ", reply has: " + (context && context.quotedMessage ? keysOf(context.quotedMessage) : "no reply"));
+    }
     return null;
 }
 
