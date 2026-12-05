@@ -256,7 +256,7 @@ test("staff only lines need a trusted user or admin, and the helpmenu command is
     setup(0);
     const other = fakeSock();
     msg = fakeMsg();
-    await eggs.before(other, msg, ctx("!mod enablehelpmenu true", { trusted: true }));
+    await eggs.before(other, msg, ctx("!mod helpmenutoggle true", { trusted: true }));
     await eggs.finish(other, msg);
     assert.deepEqual(other.sent, []);
 });
@@ -512,7 +512,7 @@ test("turning easter eggs off silences everything", async () => {
     const result = helpmenuegg.attempt(sock, fakeMsg(), { chatId: GROUP, senderJid: "a@s.whatsapp.net", trusted: true, groupAdmin: false });
     await wait();
     assert.deepEqual(result, { enable: true });
-    assert.equal(sock.sent[sock.sent.length - 1], "enablehelpmenu set to true");
+    assert.equal(sock.sent[sock.sent.length - 1], "helpmenutoggle set to true");
 });
 
 test("with easter eggs on, the self lines and untrust lines are the funny ones", () => {

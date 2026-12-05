@@ -69,7 +69,6 @@ const CATEGORIES = [
             { name: "toimage", level: "all" },
             { name: "togif", level: "all" },
             { name: "tomp3", level: "all" },
-            { name: "removebg", level: "all" },
             { name: "plane", level: "all" },
             { name: "plot", level: "all" },
             { name: "pfp", level: "all" },
@@ -551,10 +550,6 @@ const DETAILS = {
     tomp3: {
         about: "Pulls the sound out of a video or voice note as an mp3.",
         usage: ["tomp3 (reply to a video or voice note)"],
-    },
-    removebg: {
-        about: "Cuts the background out of a picture. It comes back as a file so the background stays see through.",
-        usage: ["removebg (reply to a picture)"],
     },
     slowmode: {
         about: "Makes people wait a bit between messages in this group.",

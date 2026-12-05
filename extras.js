@@ -525,7 +525,7 @@ async function downloadCapped(sock, source) {
     const stream = await downloadMediaMessage(
         source,
         "stream",
-        {},
+        { host: "mmg.whatsapp.net" },
         { logger: silentLogger, reuploadRequest: sock.updateMediaMessage }
     );
     const chunks = [];
@@ -2388,7 +2388,7 @@ async function handleDelete(sock, msg, { chatId, text, isGroup, trusted, groupAd
     }
 
     let failed = 0;
-    for (const key of [...targets, msg.key]) {
+    for (const key of targets) {
         try {
             await sock.sendMessage(chatId, { delete: key });
         } catch (error) {

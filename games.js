@@ -16,8 +16,8 @@ const sharp = require("sharp");
 
 // ============================================================
 // Saving games so a restart doesnt wipe them
-// decrypt, math, wordle, anagram, number guessing and chess get written to games-state.json
-// and picked back up when the bot connects. tournaments and the rest start over
+// every game except the tournaments gets written to games-state.json
+// and picked back up when the bot connects. tournaments start over
 // ============================================================
 
 const GAMES_STATE_FILE = path.join(__dirname, "games-state.json");
@@ -58,8 +58,49 @@ class SavedMap extends Map {
     }
 }
 
+function extraKinds() {
+    return [
+        ["ttt", tttGames],
+        ["connect4", connect4Games],
+        ["hotpotato", hotPotatoGames],
+        ["blackjack", blackjackGames],
+        ["wordchain", wordChainGames],
+        ["minesweeper", minesweeperGames],
+        ["crossword", crosswordGames],
+        ["hangman", hangmanGames],
+        ["trivia", triviaGames]
+    ];
+}
+
+function plainGame(game) {
+    return JSON.parse(JSON.stringify(game, (key, value) => {
+        if (key === "timeout" || key === "idleTimeout") return undefined;
+        if (value instanceof Set) return { __set: [...value] };
+        if (value instanceof Map) return { __map: [...value] };
+        return value;
+    }));
+}
+
+function bringBack(value) {
+    if (Array.isArray(value)) return value.map(bringBack);
+    if (value && typeof value === "object") {
+        if (Array.isArray(value.__set)) return new Set(value.__set.map(bringBack));
+        if (Array.isArray(value.__map)) return new Map(value.__map.map(([key, item]) => [key, bringBack(item)]));
+        return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, bringBack(item)]));
+    }
+    return value;
+}
+
 function snapshotGames() {
     const out = { decrypt: {}, math: {}, wordle: {}, anagram: {}, numguess: {}, chess: chess.snapshot() };
+
+    for (const [kind, games] of extraKinds()) {
+        out[kind] = {};
+        for (const [groupId, game] of games) {
+            if (game.loading) continue;
+            out[kind][groupId] = plainGame(game);
+        }
+    }
 
     for (const [groupId, game] of decryptGames) {
         if (game.loading || game.tournamentRound || !game.word) continue;
@@ -153,6 +194,47 @@ function saveSoon() {
 // guesses and hints change a game without adding or removing it, so check every few seconds too
 setInterval(saveGames, 5000).unref();
 
+function restoreMoreGames(sock, saved) {
+    const now = Date.now();
+    let count = 0;
+    const timers = {
+        ttt: game => ({ key: "timeout", message: game.status === "lobby" ? "Nobody joined, so the tic-tac-toe lobby closed." : "Time is up, so the tic-tac-toe game ended." }),
+        connect4: game => ({ key: "timeout", message: game.status === "lobby" ? "Nobody joined, so the connect 4 lobby closed." : "Time is up, so the connect 4 game ended." }),
+        blackjack: () => ({ key: "idleTimeout", message: "The blackjack game has timed out and ended." }),
+        wordchain: () => ({ key: "idleTimeout", message: "The word chain has ended because nobody replied in time.", reveal: wordChainEnded }),
+        minesweeper: () => ({ key: "idleTimeout", message: "The minesweeper game has ended because nobody played in time.", reveal: minesweeperEnded }),
+        crossword: () => ({ key: "idleTimeout", message: "The crossword has ended because nobody answered in time.", reveal: crosswordEnded }),
+        hangman: () => ({ key: "timeout", message: "Time is up, so the hangman game ended.", reveal: game => `The word was "${game.word}".` }),
+        trivia: () => ({ key: "timeout", message: "Time is up, so nobody got it.", reveal: game => `The answer was ${triviaAnswerText(game)}.` })
+    };
+
+    for (const [kind, games] of extraKinds()) {
+        for (const [groupId, raw] of Object.entries(saved[kind] || {})) {
+            try {
+                if (!raw || typeof raw !== "object" || activeExtraGame(groupId)) continue;
+                const game = bringBack(raw);
+                if (kind === "hotpotato") {
+                    const left = Number(game.explodesAt) - now;
+                    if (!(left > 0) || !game.holder?.jid) continue;
+                    games.set(groupId, game);
+                    armPotatoTimer(sock, groupId, game, left);
+                    count += 1;
+                    continue;
+                }
+                const timer = timers[kind](game);
+                const left = Number(game[timer.key + "Ends"]) - now;
+                if (!(left > 0)) continue;
+                games.set(groupId, game);
+                armTimer(sock, games, groupId, game, left, timer.message, timer.reveal, timer.key);
+                count += 1;
+            } catch (error) {
+                log.error("games", `Could not bring back a ${kind} game:`, error);
+            }
+        }
+    }
+    return count;
+}
+
 // index.js calls this when the connection opens. games that ran out of time while the bot was
 // down are dropped without a word, the rest carry on with whatever time they had left
 function restoreGames(sock) {
@@ -213,6 +295,7 @@ function restoreGames(sock) {
         // the extra games stay off unless ENABLE_EXTRA_GAMES=1
         if (extraGamesEnabled()) {
             count += chess.restore(sock, saved.chess);
+            count += restoreMoreGames(sock, saved);
 
             for (const [groupId, s] of Object.entries(saved.wordle || {})) {
                 const left = timeLeft(s.startedAt, s.durationMs || WORDLE_GAME_MS);
@@ -1335,11 +1418,11 @@ function formatGameTime(ms) {
     return parts.join(" ");
 }
 
-const tttGames = new Map();
+const tttGames = new SavedMap();
 const numGuessGames = new SavedMap();
 const wordleGames = new SavedMap();
 const anagramGames = new SavedMap();
-const hotPotatoGames = new Map();
+const hotPotatoGames = new SavedMap();
 
 function extraGamesEnabled() {
     return process.env.ENABLE_EXTRA_GAMES === "1";
@@ -1381,6 +1464,7 @@ function clearGameTimers(game) {
 // gets restarted, and "timeout" for a total time limit.
 function armTimer(sock, games, groupId, game, ms, message, revealAnswer, key = "timeout") {
     clearTimeout(game[key]);
+    game[key + "Ends"] = Date.now() + ms;
     game[key] = setTimeout(async () => {
         if (games.get(groupId) !== game) {
             return;
@@ -2550,6 +2634,27 @@ function potatoText(game) {
     return `Hot potato: ${tag(game.holder.jid)} is holding the potato. Use !pass @user to pass it on before it explodes.`;
 }
 
+function armPotatoTimer(sock, chatId, game, ms) {
+    game.explodesAt = Date.now() + ms;
+    game.timeout = setTimeout(async () => {
+        if (hotPotatoGames.get(chatId) !== game) {
+            return;
+        }
+
+        hotPotatoGames.delete(chatId);
+        try {
+            await sock.sendMessage(chatId, {
+                text: `The potato has exploded. ${tag(game.holder.jid)} was holding it.`,
+                mentions: [game.holder.jid]
+            });
+            eggs.event("potato", { sock, chatId });
+        } catch (error) {
+            log.error("games", "Error sending hot potato explosion:", error);
+        }
+    }, ms);
+    game.timeout.unref?.();
+}
+
 async function handleHotPotato(sock, msg, ctx) {
     const { chatId, senderJid, text, trusted, commandPrefix } = ctx;
     if (!await gameAllowed(sock, msg, ctx, "hot potato")) {
@@ -2596,24 +2701,7 @@ async function handleHotPotato(sock, msg, ctx) {
         timeout: null
     };
     hotPotatoGames.set(chatId, newGame);
-
-    newGame.timeout = setTimeout(async () => {
-        if (hotPotatoGames.get(chatId) !== newGame) {
-            return;
-        }
-
-        hotPotatoGames.delete(chatId);
-        try {
-            await sock.sendMessage(chatId, {
-                text: `The potato has exploded. ${tag(newGame.holder.jid)} was holding it.`,
-                mentions: [newGame.holder.jid]
-            });
-            eggs.event("potato", { sock, chatId });
-        } catch (error) {
-            log.error("games", "Error sending hot potato explosion:", error);
-        }
-    }, randomInt(HOTPOTATO_MIN_MS, HOTPOTATO_MAX_MS));
-    newGame.timeout.unref?.();
+    armPotatoTimer(sock, chatId, newGame, randomInt(HOTPOTATO_MIN_MS, HOTPOTATO_MAX_MS));
 
     await sock.sendMessage(chatId, { text: potatoText(newGame), mentions: [senderJid] });
 }
@@ -2668,7 +2756,7 @@ async function handlePass(sock, msg, ctx) {
 // ----------------------------------------------------
 // blackjack against the bot, no money involved. you just type hit or stand
 const BLACKJACK_IDLE_MS = 2 * 60 * 1000;
-const blackjackGames = new Map();
+const blackjackGames = new SavedMap();
 const CARD_RANKS = ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"];
 const CARD_SUITS = ["♠", "♥", "♦", "♣"];
 
@@ -2901,7 +2989,7 @@ async function handleSlots(sock, msg, ctx) {
 // ----------------------------------------------------
 // no dictionary check on purpose, it would be slow and would reject slang. the game just ends when the group goes quiet
 const WORDCHAIN_IDLE_MS = 60 * 1000;
-const wordChainGames = new Map();
+const wordChainGames = new SavedMap();
 const WORDCHAIN_START_LETTERS = "abcdefghilmnoprstw";
 
 function wordChainText(game) {
@@ -3011,7 +3099,7 @@ const MINESWEEPER_CELL = 56;
 const MINESWEEPER_MARGIN = 26;
 const MINESWEEPER_FONT = "DejaVu Sans, Arial, sans-serif";
 const MINESWEEPER_NUMBER_COLORS = ["", "#1565c0", "#2e7d32", "#c62828", "#283593", "#8d4004", "#00838f", "#212121", "#616161"];
-const minesweeperGames = new Map();
+const minesweeperGames = new SavedMap();
 
 function minesweeperNeighbors(game, row, col) {
     const found = [];
@@ -3278,7 +3366,7 @@ const CROSSWORD_MAX_WORDS = 8;
 const CROSSWORD_CELL = 52;
 const CROSSWORD_MARGIN = 14;
 const CROSSWORD_FONT = "DejaVu Sans, Arial, sans-serif";
-const crosswordGames = new Map();
+const crosswordGames = new SavedMap();
 const crosswordMaking = new Set();
 
 function crosswordFits(grid, word, row, col, across) {
@@ -3600,7 +3688,7 @@ const CONNECT4_ORDER = [3, 2, 4, 1, 5, 0, 6];
 const CONNECT4_CELL = 64;
 const CONNECT4_MARGIN = 32;
 const CONNECT4_FONT = "DejaVu Sans, Arial, sans-serif";
-const connect4Games = new Map();
+const connect4Games = new SavedMap();
 
 const CONNECT4_LINES = (() => {
     const lines = [];
@@ -3959,7 +4047,7 @@ async function handleConnect4Move(sock, chatId, senderJid, text) {
 
 const HANGMAN_GAME_MS = 3 * 60 * 1000;
 const HANGMAN_MAX_MISSES = 6;
-const hangmanGames = new Map();
+const hangmanGames = new SavedMap();
 
 const HANGMAN_PARTS = [
     `<circle cx="250" cy="125" r="25"/>`,
@@ -4113,7 +4201,7 @@ async function handleHangmanAnswer(sock, msg, chatId, senderJid, text) {
 }
 
 const TRIVIA_GAME_MS = 30 * 1000;
-const triviaGames = new Map();
+const triviaGames = new SavedMap();
 
 async function fetchTriviaQuestion() {
     const response = await fetch("https://opentdb.com/api.php?amount=1&type=multiple&encode=url3986", {

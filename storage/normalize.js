@@ -54,7 +54,7 @@ function defaultGroupSettings() {
         casinoenabled: false,
         // !song and !video can be switched off per group with !mod downloadmedia
         downloadmedia: true,
-        // the help menu stays off in every chat until a mod turns it on with !mod enablehelpmenu
+        // the help menu stays off in every chat until a mod turns it on with !mod helpmenutoggle
         enablehelpmenu: false,
         // when this is on only trusted people and group admins can use the bot, off until a mod turns it on
         trustedonly: false,
