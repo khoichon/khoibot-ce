@@ -59,6 +59,7 @@ const CATEGORIES = [
             { name: "quote", level: "all" },
             { name: "roast", level: "all" },
             { name: "compliment", level: "all" },
+            { name: "ship", level: "all" },
             { name: "cat", level: "all" },
             { name: "dog", level: "all" },
             { name: "meme", level: "all" },
@@ -69,7 +70,6 @@ const CATEGORIES = [
             { name: "toimage", level: "all" },
             { name: "togif", level: "all" },
             { name: "tomp3", level: "all" },
-            { name: "removebg", level: "all" },
             { name: "plane", level: "all" },
             { name: "plot", level: "all" },
             { name: "pfp", level: "all" },
@@ -158,7 +158,7 @@ const CATEGORIES = [
 const DETAILS = {
     ai: {
         about: "Chats with the AI. It follows the group's conversation, and can also draw pictures and write short stories. If web search is on for the bot, the start of your question may be sent to its search server.",
-        usage: ["ai <prompt>", "ai witt (reply to a picture)", "ai <prompt> -voice [uk, es, fr, ja...] [-local]", "ai imagine <description>", "ai story <idea>", "ai personality preset <name>"],
+        usage: ["ai <prompt>", "ai witt (reply to a picture)", "ai <prompt> -voice [uk, es, fr, ja...] [-local]", "ai imagine <description>", "ai story <idea>", "ai setpersonality preset <name>"],
     },
     summarise: {
         about: "Summarises some text, a message you reply to, or the last few messages in the group.",
@@ -280,6 +280,10 @@ const DETAILS = {
         about: "A short compliment. About you if you leave it blank.",
         usage: ["compliment @user", "compliment <text>", "compliment"],
     },
+    ship: {
+        about: "Ships two people or things together and gives their ship name and how compatible they are. The same pair always gets the same score. With one name it ships that with you.",
+        usage: ["ship <name>, <name>", "ship @user @user", "ship @user", "ship (as a reply)"],
+    },
     define: {
         about: "Looks up the definition of a word.",
         usage: ["define <word>"],
@@ -339,6 +343,10 @@ const DETAILS = {
     meme: {
         about: "Sends a random meme.",
         usage: ["meme"],
+    },
+    scp: {
+        about: "Looks up an SCP Foundation entry by its number and sends its name, object class, containment procedures, the start of its description and a link.",
+        usage: ["scp <number>"],
     },
     plane: {
         about: "Searches for plane photos.",
@@ -457,7 +465,7 @@ const DETAILS = {
         usage: ["unwarn <@user|number> [all]", "unwarn <@user|number> warnnumber <number>"],
     },
     ban: {
-        about: "Makes the bot ignore someone in this group, for a set time if you want.",
+        about: "Makes the bot ignore someone in this group, for a set time if you want. Leave the time out for no end. A time looks like 10min, 2h, 1h30min or 30d.",
         usage: ["ban [@user|number] [duration]"],
     },
     unban: {
@@ -465,7 +473,7 @@ const DETAILS = {
         usage: ["unban [@user|number]"],
     },
     shush: {
-        about: "Deletes everything someone sends until you unshush them, for a set time if you want. A reason is needed.",
+        about: "Deletes everything someone sends until you unshush them, for a set time if you want. A reason is needed. Leave the time out for no end. A time looks like 10min, 2h, 1h30min or 30d.",
         usage: ["shush [duration] <@user|number> <reason>"],
     },
     unshush: {
@@ -473,7 +481,7 @@ const DETAILS = {
         usage: ["unshush <@user|number>"],
     },
     mute: {
-        about: "Locks the group so only admins can talk, for a set time if you want.",
+        about: "Locks the group so only admins can talk, for a set time if you want. Leave the time out for no end. A time looks like 10min, 2h, 1h30min or 30d.",
         usage: ["mute [duration]"],
     },
     unmute: {
@@ -551,10 +559,6 @@ const DETAILS = {
     tomp3: {
         about: "Pulls the sound out of a video or voice note as an mp3.",
         usage: ["tomp3 (reply to a video or voice note)"],
-    },
-    removebg: {
-        about: "Cuts the background out of a picture. It comes back as a file so the background stays see through.",
-        usage: ["removebg (reply to a picture)"],
     },
     slowmode: {
         about: "Makes people wait a bit between messages in this group.",
@@ -671,4 +675,4 @@ function buildHelp(argument, who, prefix = "!") {
     return `*${category.name}*\n\n${names.join("\n")}`;
 }
 
-module.exports = { buildHelp };
+module.exports = { buildHelp, CATEGORIES, DETAILS };

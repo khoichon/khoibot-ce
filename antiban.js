@@ -46,7 +46,7 @@ const MAX_QUEUE_WAIT_MS = 120 * 1000;
 
 // Commands that call outside services or use a lot of CPU.
 const HEAVY_COMMANDS = new Set([
-    "!song", "!video", "!togif", "!tomp3", "!removebg", "!tts", "!ts", "!tscss", "!sticker", "!animsticker", "!edit", "!translate", "!wiki", "!define", "!fact", "!joke",
+    "!song", "!video", "!togif", "!tomp3", "!tts", "!ts", "!tscss", "!sticker", "!animsticker", "!edit", "!translate", "!wiki", "!define", "!fact", "!joke",
     "!summarise", "!plane", "!weather", "!scp", "!roast", "!compliment", "!websearch", "!read", "!tldr", "!screenshot", "!gif", "!image"
 ]);
 
@@ -666,10 +666,14 @@ function installCrashGuard() {
 
 let reconnectAttempts = 0;
 let connectedSince = null;
+let refusedAttempts = 0;
+
+const REFUSED_FREE_TRIES = 2;
+const REFUSED_WAITS_MS = [15, 30, 60].map(minutes => minutes * 60 * 1000);
 
 // Milliseconds to wait before reconnecting: 5s, 15s, 45s... up to the max,
 // with +-20% jitter.
-function reconnectDelay() {
+function reconnectDelay(statusCode) {
     if (!antibanEnabled()) {
         return 0;
     }
@@ -680,6 +684,11 @@ function reconnectDelay() {
     connectedSince = null;
 
     reconnectAttempts++;
+    refusedAttempts = statusCode === 405 ? refusedAttempts + 1 : 0;
+    if (refusedAttempts > REFUSED_FREE_TRIES) {
+        const longWait = REFUSED_WAITS_MS[Math.min(refusedAttempts - REFUSED_FREE_TRIES, REFUSED_WAITS_MS.length) - 1];
+        return Math.max(Math.round(longWait * (0.8 + Math.random() * 0.4)), pausedUntil - clock.now());
+    }
     const { reconnectMaxMs } = limits();
     const base = Math.min(reconnectMaxMs, 5000 * 3 ** (reconnectAttempts - 1));
     const jitter = 0.8 + Math.random() * 0.4;
@@ -688,6 +697,7 @@ function reconnectDelay() {
 }
 
 function connectionOpened() {
+    refusedAttempts = 0;
     if (antibanEnabled()) {
         connectedSince = clock.now();
     }
@@ -1189,6 +1199,7 @@ module.exports = {
             recentTexts.clear();
             warnedPfpLimit = false;
             reconnectAttempts = 0;
+            refusedAttempts = 0;
             connectedSince = null;
         }
     }

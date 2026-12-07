@@ -269,12 +269,12 @@ function saveTries(chatId, count) {
 
 function attempt(sock, msg, { chatId, senderJid, trusted, groupAdmin }) {
     if (getGroupSetting(chatId, "enablehelpmenu") === true) {
-        reply(sock, msg, "enablehelpmenu is already true").catch(() => { });
+        reply(sock, msg, "helpmenutoggle is already true").catch(() => { });
         return { enable: false };
     }
 
     if (getGroupSetting(chatId, "eastereggs") === false) {
-        reply(sock, msg, "enablehelpmenu set to true").catch(() => { });
+        reply(sock, msg, "helpmenutoggle set to true").catch(() => { });
         return { enable: true };
     }
 
@@ -305,7 +305,7 @@ function attempt(sock, msg, { chatId, senderJid, trusted, groupAdmin }) {
         const key = tries >= PITY_TRIES ? "pity" : "wins";
         const item = take(chatId, key, items);
         ctx.line = item.line;
-        send(ctx, token, `${item.line}\nenablehelpmenu set to true`, item.steps, false);
+        send(ctx, token, `${item.line}\nhelpmenutoggle set to true`, item.steps, false);
         return { enable: true };
     }
 
@@ -313,8 +313,8 @@ function attempt(sock, msg, { chatId, senderJid, trusted, groupAdmin }) {
 
     if (random() < FAKE_CHANCE) {
         const follow = draw(chatId, "fake", data.FAKE_FOLLOW_UPS);
-        ctx.line = "enablehelpmenu set to true";
-        send(ctx, token, "enablehelpmenu set to true", [{ at: 20, say: follow }], false);
+        ctx.line = "helpmenutoggle set to true";
+        send(ctx, token, "helpmenutoggle set to true", [{ at: 20, say: follow }], false);
         return { enable: false };
     }
 

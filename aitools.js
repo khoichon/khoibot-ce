@@ -9,8 +9,9 @@ const { promisify } = require("node:util");
 const { log } = require("./logging.js");
 const { reply } = require("./utils.js");
 const mediamod = require("./mediamod.js");
-const { getGroupSetting, setGroupSetting } = require("./config.js");
+const { getGroupSetting } = require("./config.js");
 const { drunkify } = require("./drunk.js");
+const aiactions = require("./aiactions.js");
 const { keepBrokenCopy } = require("./backup.js");
 
 const modelconfig = {
@@ -34,7 +35,7 @@ const modelconfig = {
 const DEFAULT_AI_MODELS = "qwen=qwen3:8b|qwen3:1.7b,llama=llama3.1:8b|llama3.2:1b,gemma=gemma3:4b|gemma3:1b";
 
 // these are already !ai words so they cant be model names
-const RESERVED_MODEL_NAMES = ["model", "default", "reset", "personality", "story", "imagine", "where", "describeimage", "witt"];
+const RESERVED_MODEL_NAMES = ["model", "default", "reset", "personality", "forget", "setpersonality", "story", "imagine", "where", "describeimage", "witt"];
 
 function parseModelChoices(text) {
     const choices = {};
@@ -58,6 +59,10 @@ async function chatSafe(client, params) {
     try {
         return await client.chat(params);
     } catch (error) {
+        if ("tools" in params && /tool/i.test(error?.message || "")) {
+            const { tools, ...rest } = params;
+            return chatSafe(client, rest);
+        }
         if ("think" in params && /think/i.test(error?.message || "")) {
             const { think, ...rest } = params;
             return client.chat(rest);
@@ -363,13 +368,13 @@ const MAX_OLD_MESSAGE_CHARS = 500; // older messages are cut to this before goin
 const DRUNK_BURP_CHANCE = 0.1;
 
 const BASE_PROMPT = "You are a helpful assistant in a WhatsApp group chat. Keep answers short and easy to read on a phone. Use plain text only, no markdown headings or tables.";
-const BOT_INFO = "You are the AI (the ai, not the bot itself!) *inside khoibot*, a WhatsApp bot. Commands start with ! and !help lists them. Besides chatting with you, khoibot can play games (!decrypt, !math, !wordle, !chess, !ttt, !blackjack, !slots), make stickers (!sticker, !ts (text to sticker), !animsticker), summarise text (!summarise), translate (!translate), roast or compliment people (!roast, !compliment), look things up (!wiki, !define, !weather, !scp), send memes (!meme), plot graphs (!plot), and help admins run a group (!mute, !shush, !warn, a bad word filter and a link blocker). Only talk about this if someone asks what you or the bot can do, and keep it short. Never invent commands that are not listed here, tell people to do !help instead. Khoibot was made by khoichon, otherwise known as nohciohk and Maxwell.";
+const BOT_INFO = "You are the AI (the ai, not the bot itself!) *inside khoibot*, a WhatsApp bot. Commands start with ! and !help lists them. Besides chatting with you (!ai can also draw pictures with !ai imagine, describe a picture with !ai describeimage, read the text in a picture with !ai witt, write stories and answer as a voice note with the -voice flag, at the end of the !ai prompt), khoibot can play games (!blackjack, !slots, !chess, !ttt, !connect4, !rps, !wordle, !wordchain, !hangman, !trivia, !minesweeper, !crossword, !numguess, !anagram, !decrypt, !math, !hotpotato), make stickers (!sticker, !ts (to sticker), !animsticker), convert media (!toimage, !togif, !tomp3), download songs and videos (!song, !video), summarise text (!summarise, !tldr), translate (!translate), roast or compliment people (!roast, !compliment), look things up (!wiki, !define, !weather, !scp, !websearch, !news, !flight, !plane, !pokemon), send memes, pictures and gifs (!meme, !image, !gif), plot graphs (!plot), and help admins run a group (!warn, !ban, !slowmode, !mute to mute/lock the whole chat, !shush to mute one person, a bad word filter and a link blocker). Only talk about this if someone asks what you or the bot can do, and keep it short. Never invent commands that are not listed here, tell people to do !help instead. Khoibot was made by khoichon, otherwise known as nohciohk, and Maxwell.";
 
 const AI_USAGE = [
     "Usage: !ai <message> to chat. I remember the last 10 messages of the conversation.",
-    "!ai personality <description> changes how I talk, for example: !ai personality act like a pirate",
-    "!ai personality reset clears it, and !ai reset forgets the conversation.",
-    "!ai personality preset <name> sets a ready made personality, for example: !ai personality preset pirate",
+    "!ai setpersonality <description> changes how I talk, for example: !ai setpersonality act like a pirate",
+    "!ai setpersonality reset clears it, and !ai forget forgets the conversation.",
+    "!ai setpersonality preset <name> sets a ready made personality, for example: !ai setpersonality preset pirate",
     "!ai story <idea> writes a short story, for example: !ai story <prompt>",
     "!ai where shows if I am running on the desktop or the pi, and which model I am using",
     "!ai describeimage reads a picture and tells you what is in it. Reply to a picture with it, or send a picture with it as the caption",
@@ -404,6 +409,9 @@ const busyChats = new Set();
 
 const AI_STATE_FILE = path.join(__dirname, "ai-state.json");
 
+let imagegenOn = false;
+let aiControlOn = false;
+
 // The personality and the conversations are saved here so a restart or a deploy
 // does not wipe them. Conversations that already timed out are left out.
 function saveAiState() {
@@ -418,17 +426,21 @@ function saveAiState() {
             }
         }
         const temp = `${AI_STATE_FILE}.tmp`;
-        const data = { personalities: Object.fromEntries(personalities), models: Object.fromEntries(chatModels), history };
+        const data = { personalities: Object.fromEntries(personalities), models: Object.fromEntries(chatModels), history, imagegen: imagegenOn, aicontrol: aiControlOn };
         fs.writeFileSync(temp, JSON.stringify(data, null, 2), "utf8");
         fs.renameSync(temp, AI_STATE_FILE);
+        return true;
     } catch (error) {
         log.error("ai", "Failed to write ai-state.json:", error);
+        return false;
     }
 }
 
 function loadAiState() {
     try {
         const saved = JSON.parse(fs.readFileSync(AI_STATE_FILE, "utf8"));
+        imagegenOn = saved?.imagegen === true;
+        aiControlOn = saved?.aicontrol === true;
         for (const [chatId, text] of Object.entries(saved?.personalities || {})) {
             if (typeof text === "string" && text) {
                 personalities.set(chatId, text);
@@ -489,11 +501,10 @@ function getHistory(chatId) {
 function buildMessages(chatId, history, prompt, onDesktop, context, grounding) {
     const personality = personalities.get(chatId);
     const messages = [];
-    const asksAboutBot = /\bbot\b|khoibot|command|feature|what can you do|!\w/i.test(prompt);
     if (personality) {
         messages.push({
             role: "system",
-            content: `${personality}\n\n${asksAboutBot ? BOT_INFO : ""}\n\nYou are replying in a WhatsApp group chat. Keep answers short, plain text only, no markdown. Stay in this personality in every reply and never break character.`
+            content: `${personality}\n\n${BOT_INFO}\n\nYou are replying in a WhatsApp group chat. Keep answers short, plain text only, no markdown. Stay in this personality in every reply and never break character.`
         });
     } else {
         messages.push({ role: "system", content: BASE_PROMPT });
@@ -503,21 +514,34 @@ function buildMessages(chatId, history, prompt, onDesktop, context, grounding) {
     // it gets added fresh on every ask and never goes into the saved history.
     if (context) {
         let note = `${context.name} is the person asking you right now. Their name gets added to your reply for you, so don't write an @ tag yourself.`;
-        if (context.recentText) {
-            note += `\n\nHere is what the group was chatting about just before, as background only. Do not answer these messages:\n${context.recentText}`;
+        if (context.speaker) {
+            note += ` Several people talk to you here, and every message from a person starts with their name. When you call someone by name, only use the name in front of their message, and the person asking you now is ${context.speaker}.`;
+        }
+        const recentText = onDesktop && context.recentTextLong ? context.recentTextLong : context.recentText;
+        if (recentText) {
+            note += `\n\nHere is what the group was chatting about just before, as background only. Do not answer these messages:\n${recentText}`;
+        }
+        if (context.replied) {
+            note += `\n\nThey are replying to this message from ${context.replied.who}: ${context.replied.text}`;
         }
         messages.push({ role: "system", content: note });
+        if (context.catalog && aiactions.wantsCatalog(prompt, onDesktop)) {
+            messages.push({ role: "system", content: context.catalog });
+        }
     }
     if (grounding) {
         messages.push({ role: "system", content: grounding.note });
     }
     // Long old answers slow down a small model a lot, so only the newest message
     // goes in full. The stored history is not changed.
-    const older = history.map(m => ({
-        role: m.role,
-        content: m.content.length > MAX_OLD_MESSAGE_CHARS ? `${m.content.slice(0, MAX_OLD_MESSAGE_CHARS)}…` : m.content
-    }));
-    return [...messages, ...older, { role: "user", content: prompt }];
+    const older = history.map(m => {
+        const content = m.role === "assistant" ? (aiactions.split(m.content).text || "Okay.") : m.content;
+        return {
+            role: m.role,
+            content: content.length > MAX_OLD_MESSAGE_CHARS ? `${content.slice(0, MAX_OLD_MESSAGE_CHARS)}…` : content
+        };
+    });
+    return [...messages, ...older, { role: "user", content: context?.speaker ? `${context.speaker}: ${prompt}` : prompt }];
 }
 
 async function askAi(chatId, prompt, choice, context) {
@@ -531,36 +555,110 @@ async function askAi(chatId, prompt, choice, context) {
     busyChats.add(chatId);
     try {
         const picked = await pickClientFor(choice || chatModels.get(chatId));
-        const grounding = await groundPrompt(prompt, getHistory(chatId));
+        const useCommand = Boolean(context?.catalog) && aiactions.coveredByCommand(prompt);
+        const grounding = useCommand ? null : await groundPrompt(prompt, getHistory(chatId));
         const history = getHistory(chatId);
         const timeout = new Promise((_, no) => setTimeout(() => no(new Error("timeout")), AI_TIMEOUT_MS));
+        const offerTool = Boolean(context?.catalog && context?.tool) && aiactions.wantsTool(prompt);
+        const chatMessages = buildMessages(chatId, history, prompt, picked.desktop, context, grounding);
+        if (offerTool) {
+            chatMessages.splice(chatMessages.length - 1, 0, { role: "system", content: aiactions.TOOL_NOTE });
+        }
         const response = await Promise.race([
             chatSafe(picked.client, {
                 model: picked.model,
                 think: picked.think,
-                messages: buildMessages(chatId, history, prompt, picked.desktop, context, grounding),
-                keep_alive: keepAlive()
+                messages: chatMessages,
+                keep_alive: keepAlive(),
+                ...(offerTool ? { tools: [context.tool] } : {})
             }),
             timeout
         ]);
 
-        let answer = (response?.message?.content || "").trim();
+        const notSure = "I'm not sure which command you mean. Try saying it another way.";
+        const answerWithoutTool = async () => {
+            try {
+                const plain = await Promise.race([
+                    chatSafe(picked.client, {
+                        model: picked.model,
+                        think: picked.think,
+                        messages: chatMessages.filter(message => message.content !== aiactions.TOOL_NOTE),
+                        keep_alive: keepAlive()
+                    }),
+                    timeout
+                ]);
+                return aiactions.split((plain?.message?.content || "").trim()).text || notSure;
+            } catch (error) {
+                log.error("ai", "Could not answer without the command tool:", error);
+                return notSure;
+            }
+        };
+        const toolNames = offerTool ? context.tool.function.parameters.properties.name.enum : [];
+        const knownCommand = command => toolNames.includes(command.slice(1).split(/\s+/)[0].toLowerCase()) && aiactions.aiSubcommandOk(command);
+        for (const call of response?.message?.tool_calls || []) {
+            log.info("ai", `Tool call: ${JSON.stringify(call?.function?.arguments || {})}`);
+        }
+        const toolCommands = (response?.message?.tool_calls || [])
+            .filter(call => call?.function?.name === "run_command")
+            .map(call => aiactions.fromTool(call.function.arguments || {}, context?.speaker))
+            .filter(knownCommand);
+        let said = (response?.message?.content || "").trim();
+        if (offerTool && !toolCommands.length && said) {
+            const found = aiactions.toolFromText(said, toolNames);
+            const command = found ? aiactions.fromTool(found.given, context?.speaker) : "";
+            if (command && knownCommand(command)) {
+                toolCommands.push(command);
+                said = found.rest;
+            } else if (/^\{[\s\S]*"name"[\s\S]*"(parameters|arguments)"[\s\S]*\}$/.test(said)) {
+                said = await answerWithoutTool();
+            }
+        }
+        if (toolCommands.length && !said) {
+            try {
+                const followUp = await Promise.race([
+                    chatSafe(picked.client, {
+                        model: picked.model,
+                        think: picked.think,
+                        messages: [
+                            {
+                                role: "system",
+                                content: `${personalities.get(chatId) || BASE_PROMPT}\n\n${context?.speaker || "Someone"} asked you something and the bot is taking care of it for them right now. It may ask them to confirm first, and it posts the outcome itself in a moment. Write one short sentence back to them, in your usual style, saying you are on it. Never say how it turned out. Never give a result, number, name, answer or score, and never mention commands, tools or the bot.`
+                            },
+                            { role: "user", content: prompt }
+                        ],
+                        keep_alive: keepAlive()
+                    }),
+                    timeout
+                ]);
+                said = aiactions.split((followUp?.message?.content || "").trim()).text;
+            } catch (error) {
+                log.error("ai", "Could not get a reply to go with the command:", error);
+            }
+        }
+        if (!toolCommands.length && response?.message?.tool_calls?.length) {
+            said = await answerWithoutTool();
+        }
+        let answer = [said, ...toolCommands.map(command => `[[run: ${command}]]`)].filter(Boolean).join("\n");
         if (!answer) {
             return "The model gave me an empty answer. Try again.";
         }
 
         const messages = [
             ...history,
-            { role: "user", content: prompt },
-            { role: "assistant", content: grounding ? answer.replace(/\s*\[\d\]/g, "") : answer }
+            { role: "user", content: context?.speaker ? `${context.speaker}: ${prompt}` : prompt },
+            { role: "assistant", content: (aiactions.split(grounding ? answer.replace(/\s*\[\d\]/g, "") : answer).text || "Okay.") }
         ].slice(-HISTORY_LIMIT);
         chatHistory.set(chatId, { messages, lastUsed: Date.now() });
         saveAiState();
 
-        if (answer.length > MAX_REPLY_CHARS) {
-            answer = `${answer.slice(0, MAX_REPLY_CHARS)}…`;
+        const planned = aiactions.split(answer);
+        let shown = planned.text;
+        if (shown.length > MAX_REPLY_CHARS) {
+            shown = `${shown.slice(0, MAX_REPLY_CHARS)}…`;
         }
-        return withSources(drunk ? drunkify(answer) : answer, grounding);
+        const runLines = planned.commands.map(command => `[[run: ${command}]]`).join("\n");
+        const finished = shown ? withSources(drunk ? drunkify(shown) : shown, grounding) : "";
+        return [finished, runLines].filter(Boolean).join("\n");
     } catch (error) {
         // the model might not be pulled on whichever machine ends up answering, so say that nicely (politely) instead of crashing
         if (error?.status_code === 404 || /not found/i.test(error?.message || "")) {
@@ -684,20 +782,20 @@ async function handleAi(chatId, argument, context, picture) {
         return "I am running on the pi with " + picked.model + "." + why;
     }
 
-    if (word === "reset") {
+    if (word === "forget") {
         chatHistory.delete(chatId);
         saveAiState();
         chatPictures.delete(chatId);
         return "Okay, I forgot our conversation.";
     }
 
-    if (word === "personality") {
+    if (word === "setpersonality") {
         const wanted = rest.join(" ").trim();
         if (!wanted) {
             const current = personalities.get(chatId);
             return current
-                ? `Current personality: ${current}\nUse !ai personality reset to clear it.`
-                : "No personality is set. Use !ai personality <description>, for example: !ai personality act like a pirate";
+                ? `Current personality: ${current}\nUse !ai setpersonality reset to clear it.`
+                : "No personality is set. Use !ai setpersonality <description>, for example: !ai setpersonality act like a pirate";
         }
         if (wanted.toLowerCase() === "reset") {
             personalities.delete(chatId);
@@ -713,7 +811,7 @@ async function handleAi(chatId, argument, context, picture) {
             const names = allowed.join(", ");
             const key = presetName.toLowerCase();
             if (!key || key === "list") {
-                return `Available presets: ${names}. Use !ai personality preset <name>, for example: !ai personality preset pirate`;
+                return `Available presets: ${names}. Use !ai setpersonality preset <name>, for example: !ai setpersonality preset pirate`;
             }
             if (!allowed.includes(key)) {
                 return `That preset does not exist. Available presets: ${names}.`;
@@ -811,8 +909,6 @@ async function askDesktop(system, prompt, timeoutMs = 20 * 1000) {
 // ----------------------------------------------------
 // draws pictures with stable diffusion webui on the desktop. the pi cant do this itself, it would take about a week per image
 const imagineConfig = {
-    // needs ENABLE_AI_IMAGINE=1 and the desktop address, otherwise the command says its not enabled
-    enabled: process.env.ENABLE_AI_IMAGINE === "1",
     host: (process.env.DESKTOP_IMAGINE_HOST || "").replace(/\/+$/, ""),
     steps: Number(process.env.IMAGINE_STEPS) || 20,
     width: Number(process.env.IMAGINE_WIDTH) || 512,
@@ -830,8 +926,9 @@ const IMAGINE_NEGATIVE = "nsfw, nudity, gore, blood, text, watermark, low qualit
 let imagineBusy = false;
 
 // fetch that gives up after a while instead of hanging forever
-async function fetchWithTimeout(url, options, ms) {
-    return fetch(url, { ...options, signal: AbortSignal.timeout(ms) });
+async function fetchWithTimeout(url, options, ms, cancel) {
+    const timeout = AbortSignal.timeout(ms);
+    return fetch(url, { ...options, signal: cancel ? AbortSignal.any([timeout, cancel]) : timeout });
 }
 
 // ping the desktop first, if its off we say so straight away instead of leaving people hanging
@@ -1001,7 +1098,7 @@ async function toJpeg(image) {
     }
 }
 
-async function generateWithOvh(prompt) {
+async function generateWithOvh(prompt, size, cancel) {
     const headers = { "Content-Type": "application/json", Accept: "application/octet-stream" };
     if (process.env.OVH_AI_TOKEN) {
         headers.Authorization = `Bearer ${process.env.OVH_AI_TOKEN}`;
@@ -1009,7 +1106,8 @@ async function generateWithOvh(prompt) {
     const response = await fetchWithTimeout(
         "https://stable-diffusion-xl.endpoints.kepler.ai.cloud.ovh.net/api/text2image",
         { method: "POST", headers, body: JSON.stringify({ prompt, negative_prompt: IMAGINE_NEGATIVE }) },
-        IMAGINE_API_TIMEOUT_MS
+        IMAGINE_API_TIMEOUT_MS,
+        cancel
     );
     if (!response.ok) {
         throw new Error(`ovh answered ${response.status}: ${await readFailure(response)}`);
@@ -1023,9 +1121,12 @@ const HORDE_POLL_MS = 4000;
 const MAX_HORDE_RESULT_BYTES = Math.ceil(MAX_IMAGINE_API_BYTES * 4 / 3) + 64 * 1024;
 const HORDE_SIZES = { wide: { width: 640, height: 448 }, tall: { width: 448, height: 640 } };
 
-async function generateWithHorde(prompt, sizeName) {
+async function generateWithHorde(prompt, sizeName, cancel) {
     const size = HORDE_SIZES[sizeName] || { width: 512, height: 512 };
     const headers = { "Content-Type": "application/json", apikey: process.env.HORDE_API_KEY || "0000000000", "Client-Agent": "khoibot:1:khoichon" };
+    if (cancel?.aborted) {
+        throw new Error("the horde was cancelled");
+    }
     const start = await fetchWithTimeout(`${HORDE_URL}/generate/async`, {
         method: "POST",
         headers,
@@ -1046,10 +1147,13 @@ async function generateWithHorde(prompt, sizeName) {
     }
 
     try {
+        if (cancel?.aborted) {
+            throw new Error("the horde was cancelled");
+        }
         const giveUpAt = Date.now() + HORDE_WAIT_MS;
         while (Date.now() < giveUpAt) {
             await new Promise(resolve => setTimeout(resolve, HORDE_POLL_MS));
-            const check = await fetchWithTimeout(`${HORDE_URL}/generate/check/${id}`, { headers }, 10000);
+            const check = await fetchWithTimeout(`${HORDE_URL}/generate/check/${id}`, { headers }, 10000, cancel);
             if (!check.ok) {
                 throw new Error(`the horde check answered ${check.status}: ${await readFailure(check)}`);
             }
@@ -1060,7 +1164,7 @@ async function generateWithHorde(prompt, sizeName) {
             if (!state.done) {
                 continue;
             }
-            const result = await fetchWithTimeout(`${HORDE_URL}/generate/status/${id}`, { headers }, 30000);
+            const result = await fetchWithTimeout(`${HORDE_URL}/generate/status/${id}`, { headers }, 30000, cancel);
             if (!result.ok) {
                 throw new Error(`the horde result answered ${result.status}: ${await readFailure(result)}`);
             }
@@ -1087,11 +1191,11 @@ const ONLINE_GENERATORS = [
     ["shizo", generateWithApi]
 ];
 
-async function generateWithApi(prompt) {
+async function generateWithApi(prompt, size, cancel) {
     const url = new URL(imagineConfig.apiUrl);
     url.searchParams.set("apikey", imagineConfig.apiKey);
     url.searchParams.set("query", prompt);
-    const response = await fetchWithTimeout(url, {}, IMAGINE_API_TIMEOUT_MS);
+    const response = await fetchWithTimeout(url, {}, IMAGINE_API_TIMEOUT_MS, cancel);
     if (!response.ok) {
         throw new Error(`the image api answered ${response.status}: ${await readFailure(response)}`);
     }
@@ -1106,28 +1210,74 @@ async function generateWithApi(prompt) {
     return image;
 }
 
+async function generateOnline(prompt, size) {
+    const stop = new AbortController();
+    try {
+        return await Promise.any(ONLINE_GENERATORS.map(async ([name, generate]) => {
+            try {
+                const image = await generate(prompt, size, stop.signal);
+                return { image, sized: name === "horde" };
+            } catch (error) {
+                if (!stop.signal.aborted) {
+                    log.error("ai", `The ${name} image generator failed:`, error);
+                }
+                throw error;
+            }
+        }));
+    } catch {
+        return null;
+    } finally {
+        stop.abort();
+    }
+}
+
+function aiControlEnabled() {
+    return aiControlOn;
+}
+
+function aiControlCommand(option) {
+    const wanted = String(option || "").toLowerCase();
+    if (wanted === "true" || wanted === "on") {
+        aiControlOn = true;
+    } else if (wanted === "false" || wanted === "off") {
+        aiControlOn = false;
+    } else if (wanted === "toggle") {
+        aiControlOn = !aiControlOn;
+    } else if (wanted) {
+        return "Usage: !special aicontrol <true|false|toggle>";
+    } else {
+        return `The ai running commands is ${aiControlOn ? "on" : "off"}. Use !special aicontrol <true|false|toggle> to change it.`;
+    }
+    const saved = saveAiState();
+    return `The ai running commands is now ${aiControlOn ? "on" : "off"}.${saved ? "" : " I could not save it though, so it goes back after a restart."}`;
+}
+
+function imagegenCommand(option) {
+    const wanted = String(option || "").toLowerCase();
+    if (wanted === "true" || wanted === "on") {
+        imagegenOn = true;
+    } else if (wanted === "false" || wanted === "off") {
+        imagegenOn = false;
+    } else if (wanted === "toggle") {
+        imagegenOn = !imagegenOn;
+    } else if (wanted) {
+        return "Usage: !special imagegen <true|false|toggle>";
+    } else {
+        return `Image generation is ${imagegenOn ? "on" : "off"}. Use !special imagegen <true|false|toggle> to change it.`;
+    }
+    const saved = saveAiState();
+    return `Image generation is now ${imagegenOn ? "on" : "off"}.${saved ? "" : " I could not save it though, so it goes back after a restart."}`;
+}
+
 // argument is whatever comes after "!ai imagine". it replies by itself since the answer is a picture, not text
-async function handleImagine(sock, msg, { chatId, trusted, argument }) {
+async function handleImagine(sock, msg, { argument }) {
     const text = argument.trim();
-    if (!imagineConfig.enabled) {
-        await reply(sock, msg, "Image generation is not enabled on this bot.");
+    if (!imagegenOn) {
+        await reply(sock, msg, "Image generation is turned off right now.");
         return;
     }
-
-    // only trusted people can flip it, and it is saved per chat so a restart keeps it
     if (text.toLowerCase() === "toggle") {
-        if (!trusted) {
-            await reply(sock, msg, "Only trusted users can turn image generation on or off.");
-            return;
-        }
-        const next = !getGroupSetting(chatId, "aiImagine");
-        setGroupSetting(chatId, "aiImagine", next);
-        await reply(sock, msg, next ? "Image generation is now on in this chat." : "Image generation is now off in this chat.");
-        return;
-    }
-
-    if (!getGroupSetting(chatId, "aiImagine")) {
-        await reply(sock, msg, "Image generation is turned off in this chat. A trusted user can turn it on with !ai imagine toggle.");
+        await reply(sock, msg, "Image generation is turned on or off for the whole bot. A trusted user can enable it with !special imagegen.");
         return;
     }
     // options go after the prompt, so we split them off before checking anything else
@@ -1164,14 +1314,10 @@ async function handleImagine(sock, msg, { chatId, trusted, argument }) {
         let image = null;
         let sized = false;
         if (useApi) {
-            for (const [name, generate] of ONLINE_GENERATORS) {
-                try {
-                    image = await generate(fullPrompt, parsed.size);
-                    sized = name === "horde";
-                    break;
-                } catch (error) {
-                    log.error("ai", `The ${name} image generator failed:`, error);
-                }
+            const online = await generateOnline(fullPrompt, parsed.size);
+            if (online) {
+                image = online.image;
+                sized = online.sized;
             }
         }
         if (!image && useLocal) {
@@ -1759,4 +1905,4 @@ function takeVoiceFlagFrom(text) {
     return { prompt: before + " " + after, accent: "auto", empty: !(before + after).trim() };
 }
 
-module.exports = { handleDescribeImage, summarizeText, writeLine, handleAi, askDesktop, handleImagine, translateText, resetAllChatModels, handleWitt, voiceNote, textToSpeech, takeVoiceFlag };
+module.exports = { handleDescribeImage, summarizeText, writeLine, handleAi, askDesktop, handleImagine, presetNames: () => Object.keys(PERSONALITY_PRESETS), imagegenCommand, aiControlEnabled, aiControlCommand, translateText, resetAllChatModels, handleWitt, voiceNote, textToSpeech, takeVoiceFlag };
