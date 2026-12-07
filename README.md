@@ -41,9 +41,9 @@ By default every link is blocked. `!mod linkwhitelist add <domain>` makes except
 
 ## Image generation
 
-- `!ai imagine <description>` draws a picture and sends it back with the description as the caption. The bot can't do this itself, since a Raspberry Pi would take ages, so it asks Stable Diffusion WebUI running on your desktop, which has to be started with the `--api` flag. Put `ENABLE_AI_IMAGINE=1` and `DESKTOP_IMAGINE_HOST` in `.env`. `IMAGINE_STEPS`, `IMAGINE_WIDTH` and `IMAGINE_HEIGHT` are optional.
+- `!ai imagine <description>` draws a picture and sends it back with the description as the caption. The bot can't do this itself, since a Raspberry Pi would take ages, so it asks Stable Diffusion WebUI running on your desktop, which has to be started with the `--api` flag. Put `DESKTOP_IMAGINE_HOST` in `.env`. `IMAGINE_STEPS`, `IMAGINE_WIDTH` and `IMAGINE_HEIGHT` are optional.
 - Options go after the description, for example `!ai imagine a cat astronaut -style anime -size wide`. The styles are anime, photo, watercolor, pixel, oil, sketch, cartoon and 3d. The sizes are wide, tall and square, and square uses the default from `.env`. The caption shows what was picked.
-- It is off in every chat to begin with. A trusted user turns it on or off for a chat with `!ai imagine toggle`, and the choice is saved. Only one picture is made at a time, descriptions can be up to 300 characters, and the bot says so if the desktop is switched off.
+- It is off to begin with. A trusted user turns it on or off for the whole bot with `!special imagegen true`, `!special imagegen false` or `!special imagegen toggle`, and the choice is saved. `!special imagegen` on its own says which one it is. Only one picture is made at a time, descriptions can be up to 300 characters, and the bot says so if the desktop is switched off.
 - The bot adds a negative prompt that steers away from nudity and gore, but that is only a nudge and not a real filter, so only turn it on in chats you trust.
 
 ## Stories
@@ -52,7 +52,7 @@ By default every link is blocked. `!mod linkwhitelist add <domain>` makes except
 
 ## Choosing the AI model
 
-`!ai model <name>` picks which model a chat uses, and `!ai <name> <prompt>` uses one for a single prompt. `!ai model default` goes back to the model from `DESKTOP_AI_MODEL` and `LOCAL_AI_MODEL`. The names and models come from `AI_MODELS` in `.env`, written as `name=desktop model|local model` with commas between names, for example `AI_MODELS=qwen=qwen3:14b|qwen3:1.7b,llama=llama3.1:8b|llama3.2:1b`. The first model is used when the desktop answers and the second when the Pi does. If you give only one model it is used for both. Every model has to be pulled with `ollama pull` on the machine that will use it. (important!!!) The names `model`, `default`, `reset`, `personality`, `story` and `imagine` are taken. Without `AI_MODELS` the bot offers qwen, llama and gemma.
+`!ai model <name>` picks which model a chat uses, and `!ai <name> <prompt>` uses one for a single prompt. `!ai model default` goes back to the model from `DESKTOP_AI_MODEL` and `LOCAL_AI_MODEL`. The names and models come from `AI_MODELS` in `.env`, written as `name=desktop model|local model` with commas between names, for example `AI_MODELS=qwen=qwen3:14b|qwen3:1.7b,llama=llama3.1:8b|llama3.2:1b`. The first model is used when the desktop answers and the second when the Pi does. If you give only one model it is used for both. Every model has to be pulled with `ollama pull` on the machine that will use it. (important!!!) The names `model`, `default`, `reset`, `personality`, `forget`, `setpersonality`, `story` and `imagine` are taken. Without `AI_MODELS` the bot offers qwen, llama and gemma.
 
 A group admin can switch the AI off for one chat with `!mod toggleai false`, and back on with `!mod toggleai true`. `!mod toggleai` on its own flips whatever it is now. It covers `!ai` and all of its subcommands, and it is on by default.
 
@@ -60,13 +60,17 @@ The bot also tells the model who is asking and, in a group, roughly what the las
 
 ## Personality presets
 
-`!ai personality preset <name>` sets a ready made personality for the chat, for example `!ai personality preset pirate`. `!ai personality preset` lists the names, which are auntie, caveman, detective, drunk, edgy, grandma, kdrama, pirate, rapper, robot, shakespeare, singlish, tigermum and yoda. A preset is saved and cleared the same way as a custom personality, with `!ai personality reset`. The edgy preset swears and makes crude jokes, so only use it in chats where that is fine. *cough* The drunk preset garbles every answer in code, and sometimes the bot just burps instead of answering.
+`!ai setpersonality preset <name>` sets a ready made personality for the chat, for example `!ai setpersonality preset pirate`. `!ai setpersonality preset` lists the names, which are auntie, caveman, detective, drunk, edgy, grandma, kdrama, pirate, rapper, robot, shakespeare, singlish, tigermum and yoda. A preset is saved and cleared the same way as a custom personality, with `!ai setpersonality reset`. `!ai forget` makes the AI forget the conversation in that chat. The edgy preset swears and makes crude jokes, so only use it in chats where that is fine. *cough* The drunk preset garbles every answer in code, and sometimes the bot just burps instead of answering.
 
 `!mod drunkmode true` makes every text reply the bot sends in that chat come out drunk, and `!mod drunkmode false` sobers it up again. `!mod drunkmode` on its own flips it. `!drunkify <text>` does the same garbling to any text you give it.
 
+## Letting the AI run commands
+
+With `!special aicontrol true` the AI can run bot commands for people in groups, so `!ai start a trivia game` or `!ai warn him for spamming` (as a reply) does the command. It is off to begin with, and `!special aicontrol false` or `toggle` turns it off again for the whole bot. It only ever runs what the person asking could run themselves, at most 3 commands at a time, and never `!special`, `!blacklist`, `!antiban`, `!messagedelay`, `!messagecooldown` or `!bot`. Admin commands, `!mod` and changing the AI's model or personality first say what they are about to do, and only run if the same person replies yes within 60 seconds. The AI gets the command list from the help menu and can see the last 10 minutes of the chat (30 on the desktop) plus the message being replied to. On the Pi it only gets the command list when the message sounds like it wants something done, to keep it fast.
+
 ## Games
 
-- `!decrypt` starts a word game and `!math [easy|medium|hard|impossible|asian]` an arithmetic and algebra one (the difficulty is random if you leave it out, and impossible and asian only happen  up when you ask for it). Both are saved in `games-state.json`, so a restart doesn't wipe them.
+- `!decrypt` starts a word game and `!math [easy|medium|hard|impossible|asian]` an arithmetic and algebra one (the difficulty is random if you leave it out, and impossible and asian only happen  up when you ask for it). Every game except the tournaments is saved in `games-state.json` with its time left, so a restart doesn't wipe them. One that ran out of time while the bot was down is dropped without a word.
 - `!math cancel` ends the game, and only whoever started it or a trusted user can do that. There is a cooldown between `!math` games in a group, 20 seconds by default, and you can change it with `MATH_COOLDOWN_SECONDS` in `.env` (0 turns it off). A game also ends by itself if nobody gets it in time: 60 seconds for easy, 90 for medium, 2 minutes for hard, 3 for impossible and 5 for asian. >:D
 - Hints are limited to 2 per game. The first one only works after a short wait from when the game starts, and each one after that waits a bit since the last hint. Both waits are 30 seconds by default, and you can change them with `HINT_START_DELAY_SECONDS` and `HINT_COOLDOWN_SECONDS` in `.env` (0 turns a wait off).
 - `!tournament create [points]` opens a tournament and enters you automatically. Others join with `!tournament join`, and the creator starts it with `!tournament start [decrypt|math]` (decrypt is the default). `!tournament status` shows the scores and `!tournament cancel` ends it.
@@ -79,10 +83,10 @@ These live in `games.js` too and need `ENABLE_EXTRA_GAMES=1`. Like the games abo
 - `!ttt` opens a tic-tac-toe lobby. A second player joins with `!ttt join`, and then you take turns sending a square from 1 to 9. `!ttt cancel` ends it.
 - `!numguess [max]` picks a number (up to 100 by default) and everyone guesses by sending plain numbers, with the bot saying higher or lower. `!wordle` starts a shared 5 letter wordle with 6 guesses, and `!anagram` scrambles a word for the first person to unscramble. All three take `hint`, and anagram takes `skip`.
 - `!hotpotato` starts a hot potato with a random fuse of 20 to 40 seconds. Pass it on with `!pass @user` (plain `!pass` hands it back). Whoever's holding it when it blows up loses, and `!hotpotato cancel` ends it early.
-- `!blackjack` deals a round of blackjack against the bot to whoever started it, who then replies `hit` or `stand`. The dealer stands on 17. `!slots` spins three reels once and tells you how you did, and `!wordchain` has everyone take turns saying a word that starts with the last letter of the one before, with no repeats and no going twice in a row. It ends when the group goes quiet for a minute. Blackjack and wordchain both take `cancel`, and neither is saved across a restart. Blackjack and slots count as casino games, so they also need `!mod casinoenabled true` in that group (it's off by default, and `gamesenabled` still has to be on).
+- `!blackjack` deals a round of blackjack against the bot to whoever started it, who then replies `hit` or `stand`. The dealer stands on 17. `!slots` spins three reels once and tells you how you did, and `!wordchain` has everyone take turns saying a word that starts with the last letter of the one before, with no repeats and no going twice in a row. It ends when the group goes quiet for a minute. Blackjack and wordchain both take `cancel`. Blackjack and slots count as casino games, so they also need `!mod casinoenabled true` in that group (it's off by default, and `gamesenabled` still has to be on).
 - `!chess` opens a chess lobby and `!chess join` takes the other side, with colours picked at random. `!chess ai [easy|medium|hard] [white|black]` plays the bot instead, and in a DM `!chess` starts a game against the bot straight away. Moves are plain messages like `e4` or `Nf3`, and the board comes back as a picture after every move. `!chess board` sends it again, `!chess resign` gives up, `!chess draw` offers a draw (the bot accepts when it isn't ahead on material) and `!chess cancel` ends the game. A lobby nobody joins closes after 2 minutes, and a game nobody moves in after 10. Set `STOCKFISH_PATH` in `.env` to let Stockfish pick the bot's moves, otherwise a small built-in engine plays.
 
-Wordle and anagram pull their words from the same random word API as decrypt, and every word gets checked against a dictionary first. With the desktop AI on, hints reword that dictionary definition. Wordle, anagram and numguess are saved like the games above, so they survive a restart. The rest time out on their own, 3 minutes at the most.
+Wordle and anagram pull their words from the same random word API as decrypt, and every word gets checked against a dictionary first. With the desktop AI on, hints reword that dictionary definition. The games time out on their own if nobody plays.
 
 ## Extra commands (opt-in)
 
@@ -90,6 +94,7 @@ Everything here lives in `extras.js` and is switched on with `ENABLE_EXTRA_COMMA
 
 - `!fact` and `!joke` send a random one, `!define <word>` looks up a definition, and `!wiki <query>` sends a Wikipedia summary.
 - `!roast` and `!compliment` write a short, friendly roast or compliment with the AI, and use some built-in lines when it cannot be reached. They take a mention, a reply or any text you type (up to 100 characters), like `!roast @user` or `!compliment my cat`. With nothing after them they are about whoever sent the command.
+- `!ship <name>, <name>` (or `!ship @user @user`, or a reply) ships two people or things together, like `!ship ship, boat`. It shows the ship name and a compatibility score, and the same pair always gets the same score. With only one name or mention it ships them with you. (credits to RuBot and wx bot)
 - `!translate <language> <text>` translates the text, where the language is a name like `french` or a code like `fr`, and `!quote <text>` quotes it and mentions you. Both of those work as a reply to a message instead.
 
 Stickers and images, which is most of what gets used:
@@ -112,7 +117,7 @@ The bot can also warn people by itself when their messages keep getting deleted 
 
 `!mod menudeletetime <0 or 15-60>` makes the bot delete its own menu again after that many seconds, so long menus don't sit in the chat. 0 leaves the menu alone.
 
-`!mod enablehelpmenu <true|false>` turns the help menu on for a chat. It's off by default, and while it's off `!help` just does its old jokee. With it on, `!help` lists the categories and `!help <category>` lists the commands in one. The categories are ai, games, utils, moderation and trusted, and people only see the categories and commands they're allowed to use.
+`!mod helpmenutoggle <true|false>` turns the help menu on for a chat. It's off by default, and while it's off `!help` just does its old jokee. With it on, `!help` lists the categories and `!help <category>` lists the commands in one. The categories are ai, games, utils, moderation and trusted, and people only see the categories and commands they're allowed to use.
 
 ## Welcome messages
 
@@ -181,7 +186,7 @@ Three more protections, on top of the ones above. Needs `ENABLE_ANTIBAN_PLUS=1` 
 
 ## Better console logging (opt-in)
 
-If you'd like tidier console output, set `ENABLE_BETTER_LOGGING=1`. Each line gets a timestamp, a level and a tag, like `[03/10/26 14:05:09] [INFO] [conn] Opened connection.`, and incoming messages look like `[03/10/26 14:05:09] +6591234567 (Maxwell) <GRP: group name> hello`, with `<DM>` for direct messages. Long messages are shortened, and errors show the first three lines of the stack trace. Colours only show up when the output goes to a terminal. Under PM2, set `FORCE_COLOR=1` to keep them in the logs, or `NO_COLOR=1` to turn them off. You can also hide parts of each line by setting any of these to `0`: `ENABLE_SHOW_PH` (shows the LID instead of the phone number), `ENABLE_SHOW_GRP` (hides the group name), `ENABLE_SHOW_NAME` (hides the name in brackets) and `ENABLE_SHOW_MESSAGE` (hides the message text).
+If you'd like tidier console output, set `ENABLE_BETTER_LOGGING=1`. Each line gets a timestamp, a level and a tag, like `[03/10/26 14:05:09] [INFO] [conn] Opened connection.`, and incoming messages look like `[03/10/26 14:05:09] +6591234567 (Maxwell) <GRP: group name> hello`, with `<DM>` for direct messages. Long messages are shortened, and errors show the first three lines of the stack trace. Colours only show up when the output goes to a terminal. Under PM2, set `FORCE_COLOR=1` to keep them in the logs, or `NO_COLOR=1` to turn them off. You can also hide parts of each line by setting any of these to `0`: `ENABLE_SHOW_PH` (shows the LID instead of the phone number), `ENABLE_SHOW_GRP` (hides the group name), `ENABLE_SHOW_NAME` (hides the name in brackets) and `ENABLE_SHOW_MESSAGE` (hides the message text). Normal chat is left out of the logs, so only commands and the bot's replies show up. Set `ENABLE_SHOW_CHAT=1` to log every message.
 
 ## Auto deploy (opt-in)
 
