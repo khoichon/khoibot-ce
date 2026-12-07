@@ -53,14 +53,14 @@ function scheduleSave() {
     }
 }
 
-function record(chatId, name, text) {
+function record(chatId, name, text, jid) {
     const clean = String(text).replace(/\s+/g, " ").trim().slice(0, MAX_TEXT_LENGTH);
     if (!clean) {
         return;
     }
 
     const list = logs.get(chatId) || [];
-    list.push({ name: name || "Someone", text: clean, time: Date.now() });
+    list.push({ name: name || "Someone", text: clean, time: Date.now(), ...(jid ? { jid } : {}) });
     // only the newest ones are worth keeping
     if (list.length > MAX_KEPT) {
         list.splice(0, list.length - MAX_KEPT);
@@ -70,11 +70,16 @@ function record(chatId, name, text) {
 }
 
 // the last count messages, oldest first, one "name: message" per line
-function recent(chatId, count) {
-    const list = (logs.get(chatId) || []).slice(-count);
+function recent(chatId, count, { withIds = false, withinMs = 0 } = {}) {
+    let list = (logs.get(chatId) || []).slice(-count);
+    if (withinMs) {
+        list = list.filter(entry => Date.now() - entry.time <= withinMs);
+    }
+    const idOf = entry => (withIds && entry.jid ? ` (@${String(entry.jid).split("@")[0].split(":")[0]})` : "");
     return {
         count: list.length,
-        text: list.map(entry => `${entry.name}: ${entry.text}`).join("\n")
+        text: list.map(entry => `${entry.name}${idOf(entry)}: ${entry.text}`).join("\n"),
+        ids: [...new Set(list.map(entry => entry.jid).filter(Boolean))]
     };
 }
 

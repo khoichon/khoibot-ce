@@ -14,7 +14,7 @@ const { keepBrokenCopy } = require("./backup.js");
 
 const { getText, reply, recentKeys } = require("./utils.js");
 const eggs = require("./eggs.js");
-const { log } = require("./logging.js");
+const { log, nameFor } = require("./logging.js");
 const aitools = require("./aitools.js");
 const animation = require("./animation.js");
 const ttsFonts = require("./ttsfonts.js");
@@ -525,7 +525,7 @@ async function downloadCapped(sock, source) {
     const stream = await downloadMediaMessage(
         source,
         "stream",
-        {},
+        { host: "mmg.whatsapp.net" },
         { logger: silentLogger, reuploadRequest: sock.updateMediaMessage }
     );
     const chunks = [];
@@ -2388,7 +2388,7 @@ async function handleDelete(sock, msg, { chatId, text, isGroup, trusted, groupAd
     }
 
     let failed = 0;
-    for (const key of [...targets, msg.key]) {
+    for (const key of targets) {
         try {
             await sock.sendMessage(chatId, { delete: key });
         } catch (error) {
@@ -3019,6 +3019,75 @@ async function handleBanter(kind, sock, msg, { text }) {
     await sock.sendMessage(chatId, { text: message, mentions: jid ? [jid] : [] }, { quoted: msg });
 }
 
+const SHIP_LINES = [
+    [100, ["A perfect match!", "Literally made for each other.", "Somebody book the wedding hall.", "100%? That is not a ship, that is destiny."]],
+    [80, ["Wow, that is a great match!", "Okay, this one actually works.", "The group chat ships it.", "Get a room, you two."]],
+    [60, ["Oooo, a chance to connect?", "There is something there...", "Not bad, not bad at all.", "One good date and this could be it."]],
+    [40, ["Hmm, it could go either way.", "Could work, could be a disaster.", "Maybe after a few more chats?", "The vibes are... complicated."]],
+    [20, ["Not looking great...", "This might be a one sided thing.", "Awkward silence detected.", "Better as friends, probably."]],
+    [0, ["Yikes, maybe just stay friends.", "Abandon ship.", "This ship sank before it left the harbour.", "Even the bot feels bad for this one."]]
+];
+
+function shipScore(first, second) {
+    const key = [first, second].map(name => name.toLowerCase().trim()).sort().join("|");
+    const hash = require("crypto").createHash("md5").update(key).digest();
+    return hash.readUInt32BE(0) % 101;
+}
+
+function shipName(first, second) {
+    if (!first || !second) {
+        return "";
+    }
+    return first.slice(0, Math.ceil(first.length / 2)) + second.slice(Math.floor(second.length / 2));
+}
+
+async function handleShip(sock, msg, { text, commandPrefix }) {
+    const chatId = msg.key.remoteJid;
+    const context = msg.message?.extendedTextMessage?.contextInfo;
+    const sender = msg.key.participant || chatId;
+    const people = [];
+    const mentions = [];
+
+    for (const jid of context?.mentionedJid || []) {
+        people.push({ shown: `@${userPart(jid)}`, name: nameFor(jid), key: userPart(jid) });
+        mentions.push(jid);
+    }
+
+    const typed = argsOf(text).replace(/@\d{5,}/g, "").trim();
+    if (typed) {
+        if (typed.length > 100) {
+            await reply(sock, msg, "That is too long. Please keep it under 100 characters.");
+            return;
+        }
+        for (const part of typed.split(/\s*(?:,|\+|&|\bx\b|\band\b)\s*/i).filter(Boolean)) {
+            people.push({ shown: part, name: part, key: part.toLowerCase() });
+        }
+    }
+
+    if (people.length < 2 && context?.quotedMessage && context.participant && !mentions.includes(context.participant)) {
+        people.push({ shown: `@${userPart(context.participant)}`, name: nameFor(context.participant), key: userPart(context.participant) });
+        mentions.push(context.participant);
+    }
+    if (people.length === 1) {
+        people.unshift({ shown: `@${userPart(sender)}`, name: msg.pushName || nameFor(sender), key: userPart(sender) });
+        mentions.push(sender);
+    }
+    if (people.length < 2) {
+        await reply(sock, msg, `Usage: ${commandPrefix}ship <name>, <name>, ${commandPrefix}ship @user @user, or reply to someone with ${commandPrefix}ship`);
+        return;
+    }
+
+    const [first, second] = people;
+    const score = shipScore(first.key, second.key);
+    const [, lines] = SHIP_LINES.find(([least]) => score >= least);
+    const line = lines[Math.floor(Math.random() * lines.length)];
+    const blend = shipName(first.name, second.name);
+    await sock.sendMessage(chatId, {
+        text: `*${first.shown} + ${second.shown}${blend ? ` = ${blend}` : ""}*\nCompatibility: *${score}%*\n${line}`,
+        mentions
+    }, { quoted: msg });
+}
+
 const handleRoast = (sock, msg, context) => handleBanter("roast", sock, msg, context);
 const handleCompliment = (sock, msg, context) => handleBanter("compliment", sock, msg, context);
 
@@ -3027,6 +3096,7 @@ const COMMANDS = {
     "!joke": handleJoke,
     "!roast": handleRoast,
     "!compliment": handleCompliment,
+    "!ship": handleShip,
     "!define": handleDefine,
     "!wiki": handleWiki,
     "!quote": handleQuote,

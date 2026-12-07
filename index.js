@@ -14,7 +14,8 @@ console.info = (...args) => {
 const {
     default: makeWASocket,
     useMultiFileAuthState,
-    DisconnectReason
+    DisconnectReason,
+    fetchLatestWaWebVersion
 } = require("baileys");
 
 const qrcode = require("qrcode-terminal");
@@ -23,6 +24,7 @@ const { getText, reply, replyTemporary, rememberKey } = require("./utils.js");
 
 const aitools = require("./aitools.js");
 const chatlog = require("./chatlog.js");
+const aiactions = require("./aiactions.js");
 const { closeStore } = require("./storage");
 const helpmenuegg = require("./helpmenuegg.js");
 const eggs = require("./eggs.js");
@@ -85,8 +87,8 @@ const commandPrefix = devMode ? "t!" : "!";
 // the antibadword only skips real commands. if it skipped everything that starts with ! anyone could put a ! in front of a bad word
 const KNOWN_COMMANDS = new Set([
     "archive", "delete", "dns", "expand", "flight", "gif", "github", "hn", "image", "ip", "isup", "news", "pinghost", "pokemon", "qr", "read", "reddit", "redirects", "screenshot", "song", "tldr", "youtube",
-    "video", "ytinfo", "tscss", "hangman", "removebg", "slowmode", "togif", "toimage", "tomp3", "trivia",
-    "ai", "anagram", "animsticker", "antiban", "automute", "autounmute", "ban", "blackjack", "blacklist", "bot", "cat", "chess", "coin", "compliment", "connect4", "credits", "crossword", "decrypt", "define", "docs", "dog", "down", "drunkify", "edit", "execute", "fact", "help", "hotpotato", "joke", "math", "meme", "menu", "messagecooldown", "messagedelay", "minesweeper", "mod", "modlog", "mute", "shush", "numguess", "pass", "pfp", "plane", "plot", "quote", "roast", "roll", "rps", "scp", "slots", "special", "sticker", "summarise", "tag", "tournament", "translate", "tts", "ts", "ttt", "unban", "unmute", "unshush", "unwarn", "up", "warn", "weather", "websearch", "whoami", "wiki", "wordchain", "wordle", "warnings",
+    "video", "ytinfo", "tscss", "hangman", "slowmode", "togif", "toimage", "tomp3", "trivia",
+    "ai", "anagram", "animsticker", "antiban", "automute", "autounmute", "ban", "blackjack", "blacklist", "bot", "cat", "chess", "coin", "compliment", "connect4", "credits", "crossword", "decrypt", "define", "docs", "dog", "down", "drunkify", "edit", "execute", "fact", "help", "hotpotato", "joke", "math", "meme", "menu", "messagecooldown", "messagedelay", "minesweeper", "mod", "modlog", "mute", "shush", "numguess", "pass", "pfp", "plane", "plot", "quote", "roast", "roll", "rps", "scp", "ship", "slots", "special", "sticker", "summarise", "tag", "tournament", "translate", "tts", "ts", "ttt", "unban", "unmute", "unshush", "unwarn", "up", "warn", "weather", "websearch", "whoami", "wiki", "wordchain", "wordle", "warnings",
     "promote", "demote", "blame", "hello", "rm", "sudo", "thank", "thanks"
 ]);
 
@@ -260,14 +262,44 @@ const startSock = async () => {
     const GROUP_CACHE_TTL_MS = 10 * 60 * 1000;
     const groupMetadataCache = new Map();
 
+    const latest = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(10000) });
     const sock = makeWASocket({
         auth: state,
+        ...(latest.isLatest ? { version: latest.version } : {}),
         cachedGroupMetadata: async (jid) => {
             const entry = groupMetadataCache.get(jid);
             if (entry && Date.now() - entry.time < GROUP_CACHE_TTL_MS) {
                 return entry.metadata;
             }
             return undefined;
+        }
+    });
+
+    let offlineTimer = null;
+    const stopOfflineBatches = () => {
+        if (offlineTimer) {
+            clearInterval(offlineTimer);
+            offlineTimer = null;
+            log.info("conn", "Done asking for queued messages.");
+        }
+    };
+    sock.ws.on("CB:ib,,offline_preview", () => {
+        stopOfflineBatches();
+        let requests = 0;
+        log.info("conn", "Asking WhatsApp for the rest of the queued messages.");
+        offlineTimer = setInterval(() => {
+            requests++;
+            if (requests > 200) {
+                stopOfflineBatches();
+                return;
+            }
+            sock.sendNode({ tag: "ib", attrs: {}, content: [{ tag: "offline_batch", attrs: { count: "100" } }] }).catch(() => { });
+        }, 5000);
+    });
+    sock.ws.on("CB:ib,,offline", stopOfflineBatches);
+    sock.ev.on("connection.update", ({ connection }) => {
+        if (connection === "close") {
+            stopOfflineBatches();
         }
     });
 
@@ -394,7 +426,7 @@ const startSock = async () => {
                         "Reconnecting..."
                     );
 
-                    const waitMs = antiban.reconnectDelay();
+                    const waitMs = antiban.reconnectDelay(statusCode);
 
                     if (waitMs > 0) {
                         log.info("conn",
@@ -793,7 +825,9 @@ const startSock = async () => {
                 if (antiban.isStale(msg)) {
                     continue;
                 }
-                rememberKey(msg.key.remoteJid, msg.key);
+                if (!msg.fromAi) {
+                    rememberKey(msg.key.remoteJid, msg.key);
+                }
 
 
                 try {
@@ -880,10 +914,11 @@ const startSock = async () => {
                 await sock.sendMessage(msg.key.remoteJid, { delete: msg.key });
             }
 
+            logging.rememberName(msg);
             const mediaTag = logging.mediaLabel(msg.message);
 
             if (!receivedText) {
-                if (mediaTag) {
+                if (mediaTag && logging.showChat()) {
                     console.log(
                         logging.betterLoggingEnabled()
                             ? logging.formatMessage({ msg, text: mediaTag })
@@ -959,13 +994,14 @@ const startSock = async () => {
                     // Logging
                     // ====================================================
 
-                    if (logging.betterLoggingEnabled()) {
+                    const shouldLog = logging.showChat() || /^\s*t?!/.test(receivedText);
+                    if (shouldLog && logging.betterLoggingEnabled()) {
 
                         console.log(
                             logging.formatMessage({ msg, text: mediaTag ? mediaTag + " " + text : text })
                         );
 
-                    } else {
+                    } else if (shouldLog) {
 
                         console.log(
                             `[${chatId}] ` +
@@ -1235,7 +1271,11 @@ Toxicity score: ${result.score}`
                     // keeps the latest messages of each group so !summarise <number> has something to read.
                     // commands are left out since nobody wants those in a summary
                     if (isGroup && !text.startsWith("!")) {
-                        chatlog.record(chatId, msg.pushName, text);
+                        chatlog.record(chatId, msg.pushName, text, senderJid);
+                    }
+
+                    if (isGroup && aitools.aiControlEnabled() && await aiactions.confirm(sock, msg, { chatId, text })) {
+                        continue;
                     }
 
                     // ====================================================
@@ -1381,7 +1421,7 @@ Toxicity score: ${result.score}`
                                 continue;
                             }
                             const ownPicture = (await mediamod.getPicture(sock, msg, true))?.buffer;
-                            const isChat = (firstWord || ownPicture) && firstWord !== "personality" && firstWord !== "reset";
+                            const isChat = (firstWord || ownPicture) && firstWord !== "setpersonality" && firstWord !== "forget";
                             const voiceFlag = isChat ? aitools.takeVoiceFlag(text.slice("!ai".length)) : null;
                             const aiPrompt = voiceFlag ? voiceFlag.prompt : text.slice("!ai".length);
                             if (voiceFlag?.problem) {
@@ -1402,11 +1442,27 @@ Toxicity score: ${result.score}`
                                 typingTimer = setInterval(() => sendPresence(typingState), 8000);
                             }
                             let answer;
+                            const idDigits = id => String(id || "").split("@")[0].split(":")[0];
+                            const aiRecent = isGroup ? chatlog.recent(chatId, 15, { withIds: true, withinMs: 10 * 60 * 1000 }) : null;
+                            const aiRecentLong = isGroup ? chatlog.recent(chatId, 40, { withIds: true, withinMs: 30 * 60 * 1000 }) : null;
                             try {
                                 // tell the ai who is asking and, in groups, what the others just said
+                                const quoted = msg.message?.extendedTextMessage?.contextInfo;
+                                const botDigits = [sock.user?.id, sock.user?.lid].filter(Boolean).map(idDigits);
+                                const repliedText = quoted?.quotedMessage
+                                    ? (getText(quoted.quotedMessage) || quoted.quotedMessage.imageMessage?.caption || quoted.quotedMessage.videoMessage?.caption || logging.mediaLabel(quoted.quotedMessage) || "[a message]")
+                                    : "";
                                 const aiContext = isChat ? {
-                                    name: msg.pushName || "Someone",
-                                    recentText: isGroup ? chatlog.recent(chatId, 10).text : ""
+                                    name: isGroup && senderJid ? `${msg.pushName || "Someone"} (@${idDigits(senderJid)})` : (msg.pushName || "Someone"),
+                                    speaker: isGroup ? (msg.pushName || "Someone") : "",
+                                    recentText: aiRecent ? aiRecent.text : "",
+                                    recentTextLong: aiRecentLong ? aiRecentLong.text : "",
+                                    replied: repliedText ? {
+                                        who: botDigits.includes(idDigits(quoted.participant)) ? "you (the bot)" : `@${idDigits(quoted.participant)}`,
+                                        text: String(repliedText).slice(0, 500)
+                                    } : null,
+                                    catalog: isGroup && !msg.fromAi && aitools.aiControlEnabled() ? aiactions.catalog({ trusted, groupAdmin }) : "",
+                                    tool: isGroup && !msg.fromAi && aitools.aiControlEnabled() ? aiactions.toolFor({ trusted, groupAdmin }) : null
                                 } : undefined;
                                 answer = await aitools.handleAi(chatId, aiPrompt, aiContext, ownPicture);
                             } finally {
@@ -1415,11 +1471,33 @@ Toxicity score: ${result.score}`
                                     sendPresence("paused");
                                 }
                             }
+                            const planned = aiactions.split(answer);
+                            if (!planned.commands.length) {
+                                const bare = aiactions.bareCommand(planned.text, aiPrompt);
+                                if (bare) {
+                                    planned.commands.push(bare.command);
+                                    planned.text = bare.text;
+                                }
+                            }
+                            answer = planned.text;
+                            const aiCommands = isGroup && !msg.fromAi && aitools.aiControlEnabled() ? planned.commands : [];
+                            const runAiCommands = () => (aiCommands.length
+                                ? aiactions.plan(sock, msg, aiCommands, { trusted, groupAdmin, prefix: commandPrefix, known: aiRecentLong ? aiRecentLong.ids : [] })
+                                : null);
+                            if (!answer) {
+                                if (aiCommands.length) {
+                                    await runAiCommands();
+                                } else {
+                                    await reply(sock, msg, "The model gave me an empty answer. Try again.");
+                                }
+                                continue;
+                            }
                             if (voiceFlag) {
                                 try {
                                     const audio = await aitools.voiceNote(answer, voiceFlag.accent, "ai", { local: voiceFlag.local });
                                     if (audio) {
                                         await sock.sendMessage(msg.key.remoteJid, { audio, mimetype: "audio/ogg; codecs=opus", ptt: true }, { quoted: msg });
+                                        await runAiCommands();
                                         continue;
                                     }
                                 } catch (error) {
@@ -1433,6 +1511,7 @@ Toxicity score: ${result.score}`
                                 aiContent = { text: `@${askerJid.split("@")[0].split(":")[0]} ${answer}`, mentions: [askerJid] };
                             }
                             await sock.sendMessage(msg.key.remoteJid, aiContent, { quoted: msg });
+                            await runAiCommands();
                         } catch (error) {
                             log.error("ai", "Error in !ai:", error);
                             await reply(sock, msg, "Something went wrong with the AI. Please try again later.");
@@ -1450,7 +1529,7 @@ Toxicity score: ${result.score}`
                         text.startsWith("!help ") ||
                         text.startsWith("!menu ")
                     ) {
-                        // with the menu turned on (!mod enablehelpmenu) show it, otherwise !help keeps doing the old tetx
+                        // with the menu turned on (!mod helpmenutoggle) show it, otherwise !help keeps doing the old tetx
                         if (getGroupSetting(chatId, "enablehelpmenu")) {
                             await reply(sock, msg, help.buildHelp(text.split(/\s+/)[1], { trusted, groupAdmin }, commandPrefix));
                         } else if (text === "!help") {
@@ -1525,7 +1604,7 @@ Toxicity score: ${result.score}`
                         await reply(
                             sock,
                             msg,
-                            "Minesweeper and Connect 4 credit goes to ASHBot, the !youtube credit goes to RuBot, and picking songs and videos by number, the voice notes for !tts and using Fish Audio credit goes to wx bot."
+                            "Minesweeper and Connect 4 credit goes to ASHBot, the !youtube credit goes to RuBot, the !ship credit goes to RuBot and wx bot, and picking songs and videos by number, the voice notes for !tts and using Fish Audio credit goes to wx bot."
                         );
                     }
 
@@ -2429,7 +2508,7 @@ Toxicity score: ${result.score}`
                                     "",
                                     "Menu",
                                     `  menudeletetime: ${getGroupSetting(chatId, "menudeletetime")}  (0 or 15-60 seconds, 0 keeps the menu)`,
-                                    ...(Math.random() < 0.3 ? [`  enablehelpmenu: ${getGroupSetting(chatId, "enablehelpmenu")}  (true|false)`] : []),
+                                    ...(Math.random() < 0.3 ? [`  helpmenutoggle: ${getGroupSetting(chatId, "enablehelpmenu")}  (true|false)`] : []),
                                     "",
                                     "To update: !mod <key> <value>",
                                     "Extra: !mod test checks whether the bot is a group admin.",
@@ -2697,15 +2776,15 @@ Toxicity score: ${result.score}`
                             continue;
                         }
 
-                        // !mod enablehelpmenu <true|false> turns the help menu on for this chat, off by default
-                        if (args[1]?.toLowerCase() === "enablehelpmenu") {
+                        // !mod helpmenutoggle <true|false> turns the help menu on for this chat, off by default
+                        if (args[1]?.toLowerCase() === "helpmenutoggle") {
                             if (args.length === 2) {
-                                await reply(sock, msg, `enablehelpmenu is currently ${getGroupSetting(chatId, "enablehelpmenu")}`);
+                                await reply(sock, msg, `helpmenutoggle is currently ${getGroupSetting(chatId, "enablehelpmenu")}`);
                                 continue;
                             }
                             const value = args[2].toLowerCase();
                             if (!["true", "false"].includes(value)) {
-                                await reply(sock, msg, "Usage: !mod enablehelpmenu <true|false>");
+                                await reply(sock, msg, "Usage: !mod helpmenutoggle <true|false>");
                                 continue;
                             }
                             if (value === "true") {
@@ -2716,15 +2795,15 @@ Toxicity score: ${result.score}`
                                 continue;
                             }
                             setGroupSetting(chatId, "enablehelpmenu", false);
-                            await reply(sock, msg, "enablehelpmenu set to false");
+                            await reply(sock, msg, "helpmenutoggle set to false");
                             continue;
                         }
 
-                        // !mod forceenablehelpmenu skips the random chance and just turns the help menu on for this chat.
+                        // !mod forcehelpmenutoggle skips the random chance and just turns the help menu on for this chat.
                         // its left out of the lists on purpose
-                        if (args[1]?.toLowerCase() === "forceenablehelpmenu") {
+                        if (args[1]?.toLowerCase() === "forcehelpmenutoggle") {
                             setGroupSetting(chatId, "enablehelpmenu", true);
-                            await replyTemporary(sock, msg, "enablehelpmenu set to true", 5);
+                            await replyTemporary(sock, msg, "helpmenutoggle set to true", 5);
                             setTimeout(() => {
                                 sock.sendMessage(chatId, { delete: msg.key }).catch(() => {});
                             }, 5000);
@@ -3244,7 +3323,7 @@ Toxicity score: ${result.score}`
 
                         // ----------------------------
                         // !mod edgypreset <true|false>
-                        // lets this group pick the edgy preset for !ai personality, it is off until someone turns it on
+                        // lets this group pick the edgy preset for !ai setpersonality, it is off until someone turns it on
                         // ----------------------------
 
                         if (setting.toLowerCase() === "edgypreset") {
@@ -3265,8 +3344,8 @@ Toxicity score: ${result.score}`
                                 sock,
                                 msg,
                                 value === "true"
-                                    ? "edgypreset set to true. The edgy preset can now be chosen with !ai personality preset edgy."
-                                    : "edgypreset set to false. The edgy preset can no longer be chosen in this group. A personality that is already set stays until it is reset with !ai personality reset."
+                                    ? "edgypreset set to true. The edgy preset can now be chosen with !ai setpersonality preset edgy."
+                                    : "edgypreset set to false. The edgy preset can no longer be chosen in this group. A personality that is already set stays until it is reset with !ai setpersonality reset."
                             );
                             continue;
                         }
@@ -3343,7 +3422,7 @@ Toxicity score: ${result.score}`
                                 "warncursestime <1-60>",
                                 "edgypreset <true|false>",
                                 "gametimer <10-3600 seconds|off>",
-                                ...(Math.random() < 0.3 ? ["enablehelpmenu <true|false>"] : []),
+                                ...(Math.random() < 0.3 ? ["helpmenutoggle <true|false>"] : []),
                                 "menudeletetime <0|15-60>"
                             ].join("\n"),
                             getGroupSetting(chatId, "menudeletetime")
@@ -3426,6 +3505,8 @@ Toxicity score: ${result.score}`
                                     "sendmessage <group id or name> <message> - Send a message to a group the bot is in",
                                     "addmember <phone number> - Add a number to the group you run this in",
                                     "resetaimodel [model] - Put every chat back on the default ai model, or on one model",
+                                    "imagegen <true|false|toggle> - Turn image generation (!ai imagine) on or off for the whole bot",
+                                    "aicontrol <true|false|toggle> - Let the ai run bot commands for people in groups, for the whole bot",
                                     "eastereggtoggle - Turn the easter eggs on or off in the group you run this in",
                                     "forceeasteregg <duration|off> - Make every easter egg fire in the group you run this in, for testing",
                                 ].join("\n")
@@ -3807,6 +3888,10 @@ Toxicity score: ${result.score}`
                                 `Every easter egg will fire in this group for ${extras.describeDuration(length)}. Use !special forceeasteregg off to stop early.` +
                                     (getGroupSetting(chatId, "eastereggs") === false ? " Easter eggs are turned off here though, so use !special eastereggtoggle first." : "")
                             );
+                        } else if (subcommand === "imagegen") {
+                            await reply(sock, msg, aitools.imagegenCommand(args[2]));
+                        } else if (subcommand === "aicontrol") {
+                            await reply(sock, msg, aitools.aiControlCommand(args[2]));
                         } else if (subcommand === "resetaimodel") {
                             await reply(sock, msg, aitools.resetAllChatModels(args[2]));
                         } else if (subcommand === "addmember") {

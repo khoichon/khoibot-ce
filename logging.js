@@ -51,6 +51,10 @@ function optionEnabled(name) {
     return process.env[name] !== "0";
 }
 
+function showChat() {
+    return process.env.ENABLE_SHOW_CHAT === "1";
+}
+
 // Colours go to a terminal only. NO_COLOR turns them off and FORCE_COLOR
 // turns them on (for example under PM2, which does not use a terminal).
 function useColor(stream = "stdout") {
@@ -130,12 +134,20 @@ function idNumber(jid) {
     return String(jid || "").split("@")[0].split(":")[0];
 }
 
-function tidyMentions(text, msg) {
-    // remember who just spoke, so later mentions of them can use their name
+function nameFor(jid) {
+    return namesById.get(idNumber(jid)) || null;
+}
+
+function rememberName(msg) {
     const senderId = idNumber(msg.key.participant || msg.key.remoteJid);
     if (msg.pushName && senderId) {
         namesById.set(senderId, msg.pushName);
     }
+}
+
+function tidyMentions(text, msg) {
+    // remember who just spoke, so later mentions of them can use their name
+    rememberName(msg);
 
     const mentioned = msg.message?.extendedTextMessage?.contextInfo?.mentionedJid || [];
     return text.replace(/@(\d{5,})/g, (whole, number) => {
@@ -231,6 +243,19 @@ function formatArgs(args) {
     for (const arg of args) {
         if (arg instanceof Error) {
             words.push(arg.message || arg.name);
+            if (arg.cause !== undefined && arg.cause !== null) {
+                const cause = arg.cause;
+                const asText = value => {
+                    try {
+                        return String(value);
+                    } catch {
+                        return Object.prototype.toString.call(value);
+                    }
+                };
+                const code = typeof cause === "object" ? cause.code : undefined;
+                const message = typeof cause === "object" && cause.message ? cause.message : asText(cause);
+                words.push("(cause: " + [code, message].filter(part => part !== undefined && part !== null && part !== "").map(asText).join(" ") + ")");
+            }
             const frames = String(arg.stack || "")
                 .split("\n")
                 .filter(line => line.trim().startsWith("at "))
@@ -355,6 +380,9 @@ const log = {
 
 module.exports = {
     betterLoggingEnabled,
+    showChat,
+    nameFor,
+    rememberName,
     rememberGroupName,
     formatMessage,
     mediaLabel,
