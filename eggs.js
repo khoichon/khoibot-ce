@@ -19,7 +19,7 @@ const RPS_REPEATS = 3;
 const RICK = "rick astley never gonna give you up";
 const OWNER_WORDS = /\b(khoichon|maxwell|nohciohk)\b/i;
 const WEB_COMMANDS = new Set(["websearch", "news", "reddit", "youtube", "hn", "read", "tldr", "expand", "redirects", "screenshot", "archive", "isup", "pinghost", "whois", "dns", "ip", "github", "gif", "image", "pokemon", "qr", "flight", "weather", "ytinfo", "song", "video"]);
-const EXTRA_COMMANDS = new Set(["fact", "joke", "roast", "compliment", "define", "wiki", "quote", "translate", "ts", "tts", "tscss", "sticker", "animsticker", "edit", "automute", "autounmute", "mute", "unmute", "shush", "unshush", "ban", "unban", "execute", "promote", "demote", "delete", "warn", "unwarn", "modlog", "warnings"]);
+const EXTRA_COMMANDS = new Set(["fact", "joke", "roast", "compliment", "ship", "define", "wiki", "quote", "translate", "ts", "tts", "ttssearch", "casino", "tscss", "sticker", "animsticker", "edit", "automute", "autounmute", "mute", "unmute", "shush", "unshush", "ban", "unban", "execute", "promote", "demote", "delete", "warn", "unwarn", "modlog", "warnings"]);
 
 let random = Math.random;
 let delay = 800;
@@ -264,7 +264,7 @@ function adminRefusal(kind, chatId, ids, senderIds) {
     if (kind === "demote" && ids.some(id => isTrusted(id))) {
         return data.SELF.demoteowner;
     }
-    if (kind === "promote" && ids.some(id => senderIds.includes(String(id).split("@")[0].split(":")[0]))) {
+    if (kind === "promote" && ids.some(id => senderIds.includes(String(id).split("@")[0].split(":")[0])) && !ids.some(id => isTrusted(id))) {
         return data.SELF.promoteself;
     }
     return null;
@@ -475,7 +475,7 @@ async function before(sock, msg, { chatId, senderJid, text, trusted, groupAdmin,
         }
 
         const entry = data.AFTER[cmd];
-        if (entry && (!entry.staff || trusted || groupAdmin) && !(cmd === "mod" && lowered.startsWith("helpmenutoggle")) && rare(chatId, entry.every) && extraAllowed(chatId)) {
+        if (entry && (!entry.staff || trusted || groupAdmin) && !(cmd === "mod" && (lowered.startsWith("helpmenuenabled") || lowered.startsWith("helpmenutoggle"))) && rare(chatId, entry.every) && extraAllowed(chatId)) {
             queue(msg, pick(entry.lines));
         }
         return false;

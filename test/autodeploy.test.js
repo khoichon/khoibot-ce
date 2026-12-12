@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { brokenPython, touchesDetoxify } = require('../autodeploy.js');
+const { brokenPython, missingModule, touchesDetoxify } = require('../autodeploy.js');
 
 function findPython() {
   for (const name of ['python3', 'python']) {
@@ -47,4 +47,21 @@ test('brokenPython finds a python file that does not parse', { skip: !python && 
 
 test('brokenPython skips files that were deleted in the pull', { skip: !python && 'no python on this machine' }, async () => {
   assert.equal(await brokenPython('detoxify/gone.py', os.tmpdir(), python), null);
+});
+
+test('missingModule finds a require that points at a file that is not there', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'khoibot-deploy-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'there.js'), 'module.exports = 1;\n');
+    fs.writeFileSync(path.join(dir, 'good.js'), 'const a = require("./there.js");\nconst b = require("node:fs");\nconst c = require("./there");\n');
+    fs.writeFileSync(path.join(dir, 'bad.js'), 'const a = require("./there.js");\nconst b = require("./nope.js");\n');
+
+    assert.equal(missingModule('good.js\nREADME.md', dir), null);
+    const broken = missingModule('good.js\nbad.js', dir);
+    assert.equal(broken.file, 'bad.js');
+    assert.match(broken.message, /nope\.js/);
+    assert.equal(missingModule('gone.js', dir), null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

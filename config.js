@@ -229,13 +229,158 @@ function getGroupSettings(groupId) {
 }
 
 
+const LOCAL_ONLY = new Set([
+    "community",
+    "communitywide",
+    "localsettings",
+    "trustedonly",
+    "slowmode",
+    "tags",
+    "helpmenutries",
+    "helpmenuused",
+    "eggcounts",
+    "raidmode",
+    "raidsaved"
+]);
+
+function communityOf(groupId) {
+
+    if (!groupId || !groupId.endsWith("@g.us")) {
+        return null;
+    }
+
+    const own = getGroupSettings(groupId);
+
+    return own.communitywide && own.community ? own.community : null;
+}
+
+function scopeOf(groupId) {
+
+    return communityOf(groupId) || groupId;
+}
+
+function settingScope(groupId, setting) {
+
+    if (LOCAL_ONLY.has(setting)) {
+        return groupId;
+    }
+
+    const community = communityOf(groupId);
+
+    if (!community) {
+        return groupId;
+    }
+
+    return getGroupSettings(groupId).localsettings.includes(setting) ? groupId : community;
+}
+
+function isLocalOnly(setting) {
+
+    return LOCAL_ONLY.has(setting);
+}
+
+function seedCommunity(groupId, communityJid) {
+
+    const config = getConfig();
+    const own = getGroupSettings(groupId);
+
+    if (!config.groupSettings[communityJid]) {
+        const copy = JSON.parse(JSON.stringify(own));
+        for (const key of LOCAL_ONLY) {
+            delete copy[key];
+        }
+        config.groupSettings[communityJid] = copy;
+        return;
+    }
+
+    const shared = getGroupSettings(communityJid);
+    const keep = new Set(own.localsettings);
+
+    for (const key of Object.keys(own)) {
+        if (LOCAL_ONLY.has(key)) {
+            continue;
+        }
+        if (JSON.stringify(own[key]) !== JSON.stringify(shared[key])) {
+            keep.add(key);
+        }
+    }
+
+    own.localsettings = [...keep];
+}
+
+function setCommunity(groupId, communityJid) {
+
+    if (!groupId || !groupId.endsWith("@g.us")) {
+        return false;
+    }
+
+    const current = getGroupSettings(groupId).community;
+    const next =
+        typeof communityJid === "string" &&
+        communityJid.endsWith("@g.us") &&
+        communityJid !== groupId
+            ? communityJid
+            : null;
+
+    if (current === next) {
+        return false;
+    }
+
+    if (next) {
+        seedCommunity(groupId, next);
+    }
+
+    getGroupSettings(groupId).community = next;
+    store.markDirty({ immediate: true });
+
+    return true;
+}
+
+function setLocalSetting(groupId, keys, local) {
+
+    const values = {};
+
+    for (const key of keys) {
+        values[key] = JSON.parse(JSON.stringify(getGroupSetting(groupId, key) ?? null));
+    }
+
+    const own = getGroupSettings(groupId);
+    const list = new Set(own.localsettings);
+
+    for (const key of keys) {
+        if (local) {
+            if (!list.has(key)) {
+                own[key] = values[key];
+                list.add(key);
+            }
+        } else {
+            list.delete(key);
+        }
+    }
+
+    own.localsettings = [...list];
+    store.markDirty({ immediate: true });
+}
+
+function getEffectiveSettings(groupId) {
+
+    const own = getGroupSettings(groupId);
+    const result = {};
+
+    for (const key of Object.keys(own)) {
+        result[key] = getGroupSetting(groupId, key);
+    }
+
+    return result;
+}
+
 function getGroupSetting(
     groupId,
     setting
 ) {
 
     const settings =
-        getGroupSettings(groupId);
+        getGroupSettings(settingScope(groupId, setting));
 
     return settings[setting];
 }
@@ -250,6 +395,8 @@ function setGroupSetting(
     if (!groupId) {
         return false;
     }
+
+    groupId = settingScope(groupId, setting);
 
     const config = getConfig();
 
@@ -302,6 +449,12 @@ module.exports = {
     getGroupSettings,
     getGroupSetting,
     setGroupSetting,
+    getEffectiveSettings,
+    communityOf,
+    scopeOf,
+    setCommunity,
+    setLocalSetting,
+    isLocalOnly,
 
     // Persistence
     commandExecuted

@@ -4,8 +4,10 @@
 
 const { reply } = require("./utils.js");
 const eggs = require("./eggs.js");
-const { randomWord, getDefinition } = require("./wordhelper.js");
+const { randomWord, getDefinition, isRealWord } = require("./wordhelper.js");
 const { askDesktop } = require("./aitools.js");
+const { isToxic } = require("./moderation.js");
+const casino = require("./casino.js");
 const { getGroupSetting } = require("./config.js");
 const { log, describeSender, describeGroup } = require("./logging.js");
 const fs = require("fs");
@@ -114,7 +116,7 @@ function snapshotGames() {
 
     for (const [groupId, game] of activeMathGames) {
         if (game.tournamentRound) continue;
-        out.math[groupId] = { answer: game.answer, question: game.question, startedAt: game.startedAt, level: game.level };
+        out.math[groupId] = { answer: game.answer, question: game.question, startedAt: game.startedAt, level: game.level, hintsUsed: game.hintsUsed || 0 };
     }
 
     for (const [groupId, game] of wordleGames) {
@@ -281,6 +283,7 @@ function restoreGames(sock) {
                 question: s.question,
                 startedAt: s.startedAt,
                 level: s.level || "medium",
+                hintsUsed: s.hintsUsed || 0,
                 tournamentRound: null
             };
 
@@ -1170,6 +1173,32 @@ function makeMathQuestion(level) {
     return Math.random() < 0.4 ? makeAlgebraQuestion(level) : makeArithmeticQuestion(level);
 }
 
+function mathHint(game) {
+    game.hintsUsed = game.hintsUsed || 0;
+    if (game.hintsUsed >= MAX_HINTS) {
+        return `No more hints are available (used ${MAX_HINTS}/${MAX_HINTS}).`;
+    }
+
+    const answer = game.answer;
+    game.hintsUsed += 1;
+    if (game.hintsUsed === 1) {
+        if (answer === 0) {
+            return `Hint 1/${MAX_HINTS}: the answer is neither positive nor negative.`;
+        }
+        const sign = answer < 0 ? "negative" : "positive";
+        if (!Number.isInteger(answer)) {
+            return `Hint 1/${MAX_HINTS}: the answer is ${sign} and has a decimal part.`;
+        }
+        const digits = String(Math.abs(answer)).length;
+        return `Hint 1/${MAX_HINTS}: the answer is ${sign} and has ${digits} ${digits === 1 ? "digit" : "digits"}.`;
+    }
+
+    const width = Math.max(4, Math.ceil(Math.abs(answer) * 0.3));
+    const start = Math.floor(answer - randomInt(0, width));
+    const end = Math.max(Math.ceil(answer), start + width);
+    return `Hint 2/${MAX_HINTS}: the answer is between ${start} and ${end}.`;
+}
+
 async function startMathGame(sock, groupId, tournamentRound = null, level = null) {
     if (activeMathGames.has(groupId)) {
         await sock.sendMessage(groupId, {
@@ -1362,8 +1391,11 @@ async function awardTournamentPoint(sock, groupId, playerId, expectedTournament)
             mentions: [playerId]
         });
         eggs.event("tournament", { sock, chatId: groupId });
+        await casino.award(sock, groupId, playerId, "tournament");
         return;
     }
+
+    await casino.award(sock, groupId, playerId, "tournamentround");
 
     await sock.sendMessage(groupId, {
         text: `@${playerId.split("@")[0]} wins the round and now has ${score}/${tournament.maxPoints} points. The next round is starting.`,
@@ -1713,6 +1745,41 @@ function tttTurnText(game) {
     return `${tag(game.players[game.turn])}'s turn (${mark}). Send a square number from 1 to 9.`;
 }
 
+function tttFinishing(board, mark) {
+    for (const line of TTT_LINES) {
+        const marks = line.map(index => board[index]);
+        if (marks.filter(cell => cell === mark).length === 2 && marks.includes(null)) {
+            return line[marks.indexOf(null)];
+        }
+    }
+    return null;
+}
+
+function tttHint(game) {
+    game.hintsUsed = game.hintsUsed || 0;
+    if (game.hintsUsed >= MAX_HINTS) {
+        return `No more hints are available (used ${MAX_HINTS}/${MAX_HINTS}).`;
+    }
+
+    const mine = game.turn === 0 ? "X" : "O";
+    const theirs = mine === "X" ? "O" : "X";
+    const free = game.board.map((cell, index) => (cell ? null : index)).filter(index => index !== null);
+    const win = tttFinishing(game.board, mine);
+    const block = tttFinishing(game.board, theirs);
+    const best = win ?? block ?? [4, 0, 2, 6, 8].find(index => free.includes(index)) ?? free[0];
+
+    game.hintsUsed += 1;
+    if (game.hintsUsed === 1) {
+        const advice = win !== null
+            ? "you can win this turn."
+            : block !== null
+                ? "the other side is about to win, block them."
+                : "nobody is about to win yet.";
+        return `Hint 1/${MAX_HINTS}: ${advice}`;
+    }
+    return `Hint 2/${MAX_HINTS}: play square ${best + 1}.`;
+}
+
 async function handleTtt(sock, msg, ctx) {
     const { chatId, senderJid, text, trusted, commandPrefix } = ctx;
     if (!await gameAllowed(sock, msg, ctx, "tic-tac-toe")) {
@@ -1735,6 +1802,23 @@ async function handleTtt(sock, msg, ctx) {
         clearGameTimers(game);
         tttGames.delete(chatId);
         await reply(sock, msg, "The tic-tac-toe game was cancelled.");
+        return;
+    }
+
+    if (argument === "hint") {
+        if (!game || game.status !== "playing") {
+            await reply(sock, msg, `There is no tic-tac-toe game in progress. Start one with ${commandPrefix}ttt.`);
+            return;
+        }
+        if (!game.vsBot) {
+            await reply(sock, msg, "Hints only work in games against me.");
+            return;
+        }
+        if (game.players[game.turn] !== senderJid) {
+            await reply(sock, msg, "It is not your turn.");
+            return;
+        }
+        await reply(sock, msg, await limitedHint(game, async () => tttHint(game)));
         return;
     }
 
@@ -1785,7 +1869,7 @@ async function handleTtt(sock, msg, ctx) {
     }
 
     if (argument) {
-        await reply(sock, msg, `Usage: ${commandPrefix}ttt [join|ai|cancel]`);
+        await reply(sock, msg, `Usage: ${commandPrefix}ttt [join|ai|hint|cancel]`);
         return;
     }
 
@@ -1891,6 +1975,9 @@ async function handleTttMove(sock, chatId, senderJid, text) {
             mentions: [senderJid]
         });
         eggs.event("tttdraw", { sock, chatId, when: !winner });
+        if (winner) {
+            await casino.award(sock, chatId, senderJid, game.vsBot ? "tttbot" : "ttt", { hints: game.hintsUsed });
+        }
         return true;
     }
 
@@ -2112,6 +2199,7 @@ async function handleNumGuessAnswer(sock, msg, chatId, senderJid, text) {
             mentions: [senderJid]
         });
         eggs.event("numguessone", { sock, chatId, when: game.guesses === 1 });
+        await casino.award(sock, chatId, senderJid, "numguess", { guesses: game.guesses, hints: game.hintsUsed });
         return true;
     }
 
@@ -2369,6 +2457,7 @@ async function handleWordle(sock, msg, ctx) {
                 mentions: [senderJid]
             });
             eggs.event("wordleone", { sock, chatId, when: game.guesses.length === 1 });
+            await casino.award(sock, chatId, senderJid, "wordle", { guesses: game.guesses.length, hints: game.hintsUsed });
             return;
         }
 
@@ -2580,6 +2669,7 @@ async function handleAnagramAnswer(sock, msg, chatId, senderJid, text) {
         mentions: [senderJid]
     });
     eggs.event("anagramfast", { sock, chatId, when: Date.now() - (game.startedAt || 0) < 3000 });
+    await casino.award(sock, chatId, senderJid, "anagram", { hints: game.hintsUsed });
     return true;
 }
 
@@ -2687,6 +2777,11 @@ async function handleHotPotato(sock, msg, ctx) {
 
     if (game) {
         await sock.sendMessage(chatId, { text: potatoText(game), mentions: [game.holder.jid] });
+        return;
+    }
+
+    if (ctx.isGroup && !getGroupSetting(chatId, "hotpotatoenabled")) {
+        await reply(sock, msg, "A moderator has turned hot potato off in this group.");
         return;
     }
 
@@ -2830,16 +2925,56 @@ async function finishBlackjack(sock, msg, game, bust) {
     } else {
         verdict = "It is a tie. Nobody wins this round.";
     }
-    await reply(
-        sock,
-        msg,
-        [
-            `Your hand: ${showHand(game.player)} (${player})`,
-            `Dealer: ${showHand(game.dealer)} (${dealer})`,
-            verdict
-        ].join("\n")
-    );
+    const lines = [
+        `Your hand: ${showHand(game.player)} (${player})`,
+        `Dealer: ${showHand(game.dealer)} (${dealer})`,
+        verdict
+    ];
+    if (game.bet) {
+        const returned = verdict.includes("You win.") ? game.bet * 2 : verdict.startsWith("It is a tie") ? game.bet : 0;
+        lines.push(casino.settleBet(msg.key.remoteJid, game.starterJid, game.bet, returned, game.betTier));
+    }
+    await reply(sock, msg, lines.join("\n"));
     eggs.blackjack(sock, msg, { chatId: msg.key.remoteJid, senderJid: game.starterJid, won: verdict.includes("You win.") });
+}
+
+function cardValue(card) {
+    if (card.rank === "A") return 11;
+    if (["J", "Q", "K"].includes(card.rank)) return 10;
+    return Number(card.rank);
+}
+
+function blackjackAdvice(game) {
+    const total = handTotal(game.player);
+    const hard = game.player.reduce((sum, card) => sum + (card.rank === "A" ? 1 : cardValue(card)), 0);
+    const soft = game.player.some(card => card.rank === "A") && hard + 10 <= 21;
+    const up = cardValue(game.dealer[0]);
+
+    if (soft) {
+        if (total >= 19) return "stand";
+        if (total === 18) return up >= 2 && up <= 8 ? "stand" : "hit";
+        return "hit";
+    }
+    if (total >= 17) return "stand";
+    if (total >= 13) return up <= 6 ? "stand" : "hit";
+    if (total === 12) return up >= 4 && up <= 6 ? "stand" : "hit";
+    return "hit";
+}
+
+function blackjackHint(game) {
+    game.hintsUsed = game.hintsUsed || 0;
+    if (game.hintsUsed >= MAX_HINTS) {
+        return `No more hints are available (used ${MAX_HINTS}/${MAX_HINTS}).`;
+    }
+
+    game.hintsUsed += 1;
+    if (game.hintsUsed === 1) {
+        const unseen = [...game.deck, game.dealer[1]];
+        const busts = unseen.filter(card => handTotal([...game.player, card]) > 21).length;
+        const chance = Math.round((busts / unseen.length) * 100);
+        return `Hint 1/${MAX_HINTS}: if you hit, there is about a ${chance}% chance you bust.`;
+    }
+    return `Hint 2/${MAX_HINTS}: the usual play here is to ${blackjackAdvice(game)}.`;
 }
 
 async function handleBlackjack(sock, msg, ctx) {
@@ -2860,11 +2995,24 @@ async function handleBlackjack(sock, msg, ctx) {
         }
         clearGameTimers(game);
         blackjackGames.delete(chatId);
-        await reply(sock, msg, "The blackjack game has been cancelled.");
+        await reply(sock, msg, game.bet ? "The blackjack game has been cancelled. The bet is gone." : "The blackjack game has been cancelled.");
         return;
     }
-    if (argument) {
-        await reply(sock, msg, `Usage: ${commandPrefix}blackjack [cancel]`);
+    if (argument === "hint") {
+        if (!game) {
+            await reply(sock, msg, `There is no blackjack game in progress. Start one with ${commandPrefix}blackjack.`);
+            return;
+        }
+        if (senderJid !== game.starterJid && !sameWho(senderIds(msg), game.starterIds)) {
+            await reply(sock, msg, "Only the player who started the game can ask for a hint.");
+            return;
+        }
+        await reply(sock, msg, await limitedHint(game, async () => blackjackHint(game)));
+        return;
+    }
+    const betWord = /^(\d+|all|half)$/.test(argument) ? argument : null;
+    if (argument && !betWord) {
+        await reply(sock, msg, `Usage: ${commandPrefix}blackjack [bet|hint|cancel]`);
         return;
     }
     if (game) {
@@ -2874,6 +3022,21 @@ async function handleBlackjack(sock, msg, ctx) {
     if (!await canStartGame(sock, msg, chatId, senderJid, "blackjack")) {
         return;
     }
+    let bet = 0;
+    let betTier = 0;
+    if (betWord) {
+        if (!casino.betsAllowed(chatId)) {
+            await reply(sock, msg, "Betting needs points turned on in this group with !mod pointsenabled, along with casino games.");
+            return;
+        }
+        const parsed = casino.parseBet(betWord, chatId, senderJid);
+        if (parsed.error) {
+            await reply(sock, msg, parsed.error);
+            return;
+        }
+        bet = parsed.amount;
+        betTier = casino.placeBet(chatId, senderJid, bet);
+    }
     const deck = newDeck();
     const newGame = {
         deck,
@@ -2881,6 +3044,8 @@ async function handleBlackjack(sock, msg, ctx) {
         dealer: [deck.pop(), deck.pop()],
         starterIds: senderIds(msg),
         starterJid: senderJid,
+        bet,
+        betTier,
         idleTimeout: null
     };
     // a natural 21 on the deal ends the game straight away
@@ -2893,7 +3058,8 @@ async function handleBlackjack(sock, msg, ctx) {
             [
                 `Your hand: ${showHand(newGame.player)} (21)`,
                 `Dealer: ${showHand(newGame.dealer)} (${handTotal(newGame.dealer)})`,
-                dealerNatural ? "Both of you have blackjack, so it is a tie." : "Blackjack. You win."
+                dealerNatural ? "Both of you have blackjack, so it is a tie." : "Blackjack. You win.",
+                ...(bet ? [casino.settleBet(chatId, senderJid, bet, dealerNatural ? bet : Math.floor(bet * 2.5), betTier)] : [])
             ].join("\n")
         );
         eggs.blackjack(sock, msg, { chatId, senderJid, won: !dealerNatural });
@@ -2963,11 +3129,28 @@ async function handleBlackjackMove(sock, msg, chatId, senderJid, text) {
 // !slots :D 
 // ----------------------------------------------------
 // one spin and done. nothing is stored so it doesnt count as a running game
-const SLOT_SYMBOLS = ["🍒", "🍋", "🍊", "🍇", "🔔", "⭐", "7️⃣"];
+const SLOT_SYMBOLS = ["🍒", "🍋", "🔔", "⭐", "7️⃣"];
 
 async function handleSlots(sock, msg, ctx) {
     if (!await casinoAllowed(sock, msg, ctx)) {
         return;
+    }
+    const { chatId, senderJid, text } = ctx;
+    const betWord = /^(\d+|all|half)$/.exec(text.slice("!slots".length).trim().toLowerCase())?.[1] || null;
+    let bet = 0;
+    let betTier = 0;
+    if (betWord) {
+        if (!casino.betsAllowed(chatId)) {
+            await reply(sock, msg, "Betting needs points turned on in this group with !mod pointsenabled, along with casino games.");
+            return;
+        }
+        const parsed = casino.parseBet(betWord, chatId, senderJid);
+        if (parsed.error) {
+            await reply(sock, msg, parsed.error);
+            return;
+        }
+        bet = parsed.amount;
+        betTier = casino.placeBet(chatId, senderJid, bet);
     }
     const reels = [0, 1, 2].map(() => SLOT_SYMBOLS[randomInt(0, SLOT_SYMBOLS.length - 1)]);
     const distinct = new Set(reels).size;
@@ -2981,13 +3164,14 @@ async function handleSlots(sock, msg, ctx) {
     } else {
         verdict = "No match. Better luck next time.";
     }
-    await reply(sock, msg, `Slots\n[ ${reels.join(" | ")} ]\n${verdict}`);
+    const betLine = bet ? `\n${casino.settleBet(chatId, senderJid, bet, Math.floor(bet * casino.slotsPayout(reels)), betTier)}` : "";
+    await reply(sock, msg, `Slots\n[ ${reels.join(" | ")} ]\n${verdict}${betLine}`);
 }
 
 // ----------------------------------------------------
 // !wordchain
 // ----------------------------------------------------
-// no dictionary check on purpose, it would be slow and would reject slang. the game just ends when the group goes quiet
+// words get checked against the dictionary, and one it cant check is let through. the game ends when the group goes quiet
 const WORDCHAIN_IDLE_MS = 60 * 1000;
 const wordChainGames = new SavedMap();
 const WORDCHAIN_START_LETTERS = "abcdefghilmnoprstw";
@@ -2998,6 +3182,71 @@ function wordChainText(game) {
 
 function wordChainEnded(game) {
     return `${game.count} ${game.count === 1 ? "word was" : "words were"} chained.`;
+}
+
+const hintingNow = new WeakSet();
+
+async function wordChainHintWord(game) {
+    if (game.hintWord && game.hintWord[0] === game.letter && !game.used.has(game.hintWord)) {
+        return game.hintWord;
+    }
+
+    const pattern = encodeURIComponent(`${game.letter}??*`);
+    const response = await fetch(`https://api.datamuse.com/words?sp=${pattern}&md=f&max=300`, {
+        signal: AbortSignal.timeout(5000)
+    });
+    if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+    }
+
+    const data = await response.json();
+    const pool = data
+        .filter(entry => /^[a-z]{3,10}$/.test(entry.word) && !game.used.has(entry.word))
+        .filter(entry => (Number((entry.tags || []).find(tag => tag.startsWith("f:"))?.slice(2)) || 0) >= 2)
+        .map(entry => entry.word)
+        .slice(0, 60);
+
+    while (pool.length) {
+        const pick = pool.splice(randomInt(0, pool.length - 1), 1)[0];
+        try {
+            const result = await isToxic(pick, 0.5);
+            if (result.toxic) {
+                continue;
+            }
+        } catch (error) {
+            log.warn("games", "couldnt check the word chain hint word, using it anyway:", error.message);
+        }
+        game.hintWord = pick;
+        return pick;
+    }
+    return null;
+}
+
+async function wordChainHint(game) {
+    if (hintingNow.has(game)) {
+        return "Still thinking of a hint. Give me a moment.";
+    }
+
+    hintingNow.add(game);
+    try {
+        let word = null;
+        try {
+            word = await wordChainHintWord(game);
+        } catch (error) {
+            log.warn("games", "couldnt get a word for the word chain hint:", error.message);
+        }
+        if (!word) {
+            return "I could not think of a word right now. Try again in a moment.";
+        }
+
+        game.hintsUsed = (game.hintsUsed || 0) + 1;
+        if (game.hintsUsed === 1) {
+            return `Hint 1/${MAX_HINTS}: try a word that starts with ${word.slice(0, 2).toUpperCase()} and has ${word.length} letters.`;
+        }
+        return `Hint 2/${MAX_HINTS}: how about "${word}"?`;
+    } finally {
+        hintingNow.delete(game);
+    }
 }
 
 async function handleWordChain(sock, msg, ctx) {
@@ -3021,8 +3270,16 @@ async function handleWordChain(sock, msg, ctx) {
         await reply(sock, msg, `The word chain game has been cancelled. ${wordChainEnded(game)}`);
         return;
     }
+    if (argument === "hint") {
+        if (!game) {
+            await reply(sock, msg, `There is no word chain game in progress. Start one with ${commandPrefix}wordchain.`);
+            return;
+        }
+        await reply(sock, msg, await limitedHint(game, () => wordChainHint(game)));
+        return;
+    }
     if (argument) {
-        await reply(sock, msg, `Usage: ${commandPrefix}wordchain [cancel]`);
+        await reply(sock, msg, `Usage: ${commandPrefix}wordchain [hint|cancel]`);
         return;
     }
     if (game) {
@@ -3071,8 +3328,20 @@ async function handleWordChainAnswer(sock, msg, chatId, senderJid, text) {
     if (!/^[a-z]{3,20}$/.test(word) || word[0] !== game.letter) {
         return false;
     }
+    if (/(.)\1\1/.test(word) || (word.length >= 5 && new Set(word).size <= 2)) {
+        await reply(sock, msg, `"${word}" doesn't look like a real word. Try another word.`);
+        return true;
+    }
     if (game.used.has(word)) {
         await reply(sock, msg, `"${word}" has already been used. Try another word.`);
+        return true;
+    }
+    const real = await isRealWord(word);
+    if (wordChainGames.get(chatId) !== game || game.letter !== word[0] || game.used.has(word)) {
+        return true;
+    }
+    if (real === false) {
+        await reply(sock, msg, `"${word}" isn't in the dictionary. Try another word.`);
         return true;
     }
     game.used.add(word);
@@ -3233,6 +3502,59 @@ function armMinesweeperTimer(sock, chatId, game) {
     );
 }
 
+function minesweeperName(game, key) {
+    return MINESWEEPER_COLUMNS[key % game.size] + (Math.floor(key / game.size) + 1);
+}
+
+function minesweeperSafeSquare(game) {
+    const kept = game.hintSquare;
+    if (typeof kept === "number" && !game.opened.has(kept) && !game.mineAt.has(kept) && !game.flagged.has(kept)) {
+        return kept;
+    }
+
+    const safe = [];
+    const near = [];
+    for (let key = 0; key < game.size * game.size; key++) {
+        if (game.opened.has(key) || game.mineAt.has(key) || game.flagged.has(key)) {
+            continue;
+        }
+        safe.push(key);
+        const row = Math.floor(key / game.size);
+        const col = key % game.size;
+        if (minesweeperNeighbors(game, row, col).some(([r, c]) => game.opened.has(r * game.size + c))) {
+            near.push(key);
+        }
+    }
+
+    const pool = near.length ? near : safe;
+    if (!pool.length) {
+        return null;
+    }
+    game.hintSquare = pool[randomInt(0, pool.length - 1)];
+    return game.hintSquare;
+}
+
+function minesweeperHint(game) {
+    game.hintsUsed = game.hintsUsed || 0;
+    if (game.hintsUsed >= MAX_HINTS) {
+        return `No more hints are available (used ${MAX_HINTS}/${MAX_HINTS}).`;
+    }
+    if (!game.started) {
+        return "Dig a square first. The first one is always safe, and then I can help.";
+    }
+
+    const key = minesweeperSafeSquare(game);
+    if (key === null) {
+        return "There is nothing left that I can point out.";
+    }
+
+    game.hintsUsed += 1;
+    if (game.hintsUsed === 1) {
+        return `Hint 1/${MAX_HINTS}: there is a safe square in row ${Math.floor(key / game.size) + 1}.`;
+    }
+    return `Hint 2/${MAX_HINTS}: ${minesweeperName(game, key)} is safe.`;
+}
+
 async function handleMinesweeper(sock, msg, ctx) {
     const { chatId, senderJid, text, trusted, commandPrefix } = ctx;
     if (!await gameAllowed(sock, msg, ctx, "minesweeper")) {
@@ -3254,8 +3576,16 @@ async function handleMinesweeper(sock, msg, ctx) {
         await reply(sock, msg, "The minesweeper game has been cancelled. " + minesweeperEnded(game));
         return;
     }
+    if (argument === "hint") {
+        if (!game) {
+            await reply(sock, msg, "There is no minesweeper game in progress. Start one with " + commandPrefix + "minesweeper.");
+            return;
+        }
+        await reply(sock, msg, await limitedHint(game, async () => minesweeperHint(game)));
+        return;
+    }
     if (argument && !Object.hasOwn(MINESWEEPER_LEVELS, argument)) {
-        await reply(sock, msg, "Usage: " + commandPrefix + "minesweeper [easy|medium|hard|cancel]");
+        await reply(sock, msg, "Usage: " + commandPrefix + "minesweeper [easy|medium|hard|hint|cancel]");
         return;
     }
     if (game) {
@@ -3347,6 +3677,7 @@ async function handleMinesweeperAnswer(sock, msg, chatId, senderJid, text) {
         clearGameTimers(game);
         minesweeperGames.delete(chatId);
         await sendMinesweeper(sock, chatId, game, tag(senderJid) + " cleared the board!", true, [senderJid]);
+        await casino.award(sock, chatId, senderJid, "minesweeper", { level: game.level, hints: game.hintsUsed });
         return true;
     }
     armMinesweeperTimer(sock, chatId, game);
@@ -3668,6 +3999,7 @@ async function handleCrosswordAnswer(sock, msg, chatId, senderJid, text) {
         crosswordGames.delete(chatId);
         await sendCrossword(sock, chatId, game, tag(senderJid) + " solved " + label + ", the crossword is complete!", [senderJid]);
         eggs.event("crossword", { sock, chatId });
+        await casino.award(sock, chatId, senderJid, "crossword");
         return true;
     }
     armCrosswordTimer(sock, chatId, game);
@@ -3892,6 +4224,39 @@ function armConnect4Timer(sock, chatId, game) {
     );
 }
 
+function connect4HintColumn(game) {
+    const key = game.board.join("");
+    if (game.hintKey !== key) {
+        game.hintKey = key;
+        game.hintColumn = connect4BotMove(game.board.slice(), game.turn + 1, game.turn === 0 ? 2 : 1);
+    }
+    return game.hintColumn;
+}
+
+function connect4Hint(game) {
+    game.hintsUsed = game.hintsUsed || 0;
+    if (game.hintsUsed >= MAX_HINTS) {
+        return `No more hints are available (used ${MAX_HINTS}/${MAX_HINTS}).`;
+    }
+
+    const best = connect4HintColumn(game);
+    game.hintsUsed += 1;
+    if (game.hintsUsed === 1) {
+        const others = [];
+        for (let col = 0; col < CONNECT4_COLUMNS; col++) {
+            if (col !== best && connect4Drop(game.board, col) >= 0) {
+                others.push(col);
+            }
+        }
+        if (!others.length) {
+            return `Hint 1/${MAX_HINTS}: play column ${best + 1}.`;
+        }
+        const pair = [best, others[randomInt(0, others.length - 1)]].sort((a, b) => a - b);
+        return `Hint 1/${MAX_HINTS}: the best move is column ${pair[0] + 1} or ${pair[1] + 1}.`;
+    }
+    return `Hint 2/${MAX_HINTS}: play column ${best + 1}.`;
+}
+
 async function handleConnect4(sock, msg, ctx) {
     const { chatId, senderJid, text, trusted, commandPrefix } = ctx;
     if (!await gameAllowed(sock, msg, ctx, "connect 4")) {
@@ -3913,6 +4278,23 @@ async function handleConnect4(sock, msg, ctx) {
         clearGameTimers(game);
         connect4Games.delete(chatId);
         await reply(sock, msg, "The connect 4 game was cancelled.");
+        return;
+    }
+
+    if (argument === "hint") {
+        if (!game || game.status !== "playing") {
+            await reply(sock, msg, `There is no connect 4 game in progress. Start one with ${commandPrefix}connect4.`);
+            return;
+        }
+        if (!game.vsBot) {
+            await reply(sock, msg, "Hints only work in games against me.");
+            return;
+        }
+        if (game.players[game.turn] !== senderJid) {
+            await reply(sock, msg, "It is not your turn.");
+            return;
+        }
+        await reply(sock, msg, await limitedHint(game, async () => connect4Hint(game)));
         return;
     }
 
@@ -3957,7 +4339,7 @@ async function handleConnect4(sock, msg, ctx) {
     }
 
     if (argument) {
-        await reply(sock, msg, `Usage: ${commandPrefix}connect4 [join|ai|cancel]`);
+        await reply(sock, msg, `Usage: ${commandPrefix}connect4 [join|ai|hint|cancel]`);
         return;
     }
 
@@ -4016,6 +4398,9 @@ async function handleConnect4Move(sock, chatId, senderJid, text) {
         clearGameTimers(game);
         connect4Games.delete(chatId);
         await sendConnect4(sock, chatId, game, line ? `${tag(senderJid)} wins!` : "It's a draw.", [senderJid]);
+        if (line) {
+            await casino.award(sock, chatId, senderJid, game.vsBot ? "connect4bot" : "connect4", { hints: game.hintsUsed });
+        }
         return true;
     }
 
@@ -4102,6 +4487,7 @@ async function hangmanGuess(sock, msg, chatId, senderJid, game, guess) {
         log.info("games", `Hangman in ${describeGroup(chatId)} ended, ${won ? "won" : "lost"}. The word was: ${game.word}`);
         if (won) {
             await sendHangman(sock, chatId, game, `${tag(senderJid)} got it. The word was "${game.word}".`, [senderJid]);
+            await casino.award(sock, chatId, senderJid, "hangman", { misses: game.misses.length, hints: game.hintsUsed });
         } else {
             await sendHangman(sock, chatId, game, `The man was hanged. The word was "${game.word}".`, [], true);
             eggs.event("hangmanlose", { sock, chatId });
@@ -4111,6 +4497,23 @@ async function hangmanGuess(sock, msg, chatId, senderJid, game, guess) {
 
     const hit = game.word.includes(guess);
     await sendHangman(sock, chatId, game, guess.length === 1 ? (hit ? `${guess.toUpperCase()} is in the word.` : `No ${guess.toUpperCase()}.`) : "");
+}
+
+function hangmanHint(game) {
+    game.hintsUsed = game.hintsUsed || 0;
+    if (game.hintsUsed >= MAX_HINTS) {
+        return `No more hints are available (used ${MAX_HINTS}/${MAX_HINTS}).`;
+    }
+
+    const left = [...new Set(game.word)].filter(letter => !game.guessed.has(letter));
+    if (left.length <= 1) {
+        return "There is only one letter left, so just guess the word.";
+    }
+
+    const letter = left[randomInt(0, left.length - 1)];
+    game.guessed.add(letter);
+    game.hintsUsed += 1;
+    return `Hint ${game.hintsUsed}/${MAX_HINTS}: the word has ${letter.toUpperCase()}.`;
 }
 
 async function handleHangman(sock, msg, ctx) {
@@ -4137,12 +4540,27 @@ async function handleHangman(sock, msg, ctx) {
         return;
     }
 
+    if (argument === "hint") {
+        if (!game || game.loading) {
+            await reply(sock, msg, game ? "The hangman game is starting. Please wait." : `There is no hangman game in progress. Start one with ${commandPrefix}hangman.`);
+            return;
+        }
+        const before = game.hintsUsed || 0;
+        const answer = await limitedHint(game, async () => hangmanHint(game));
+        if ((game.hintsUsed || 0) > before) {
+            await sendHangman(sock, chatId, game, answer);
+        } else {
+            await reply(sock, msg, answer);
+        }
+        return;
+    }
+
     if (argument && game && !game.loading && /^[a-z]$/.test(argument)) {
         await hangmanGuess(sock, msg, chatId, senderJid, game, argument);
         return;
     }
     if (argument) {
-        await reply(sock, msg, `Usage: ${commandPrefix}hangman [cancel]`);
+        await reply(sock, msg, `Usage: ${commandPrefix}hangman [hint|cancel]`);
         return;
     }
 
@@ -4246,6 +4664,26 @@ function triviaAnswerText(game) {
     return `${TRIVIA_LETTERS[game.correct]}) ${game.answers[game.correct]}`;
 }
 
+function triviaHint(game) {
+    game.hintsUsed = game.hintsUsed || 0;
+    if (game.hintsUsed >= MAX_HINTS) {
+        return `No more hints are available (used ${MAX_HINTS}/${MAX_HINTS}).`;
+    }
+
+    game.eliminated = game.eliminated || [];
+    const wrong = game.answers
+        .map((answer, index) => index)
+        .filter(index => index !== game.correct && !game.eliminated.includes(index));
+    if (!wrong.length) {
+        return "There is nothing left to rule out.";
+    }
+
+    const out = wrong[randomInt(0, wrong.length - 1)];
+    game.eliminated.push(out);
+    game.hintsUsed += 1;
+    return `Hint ${game.hintsUsed}/${MAX_HINTS}: it is not ${TRIVIA_LETTERS[out]}.`;
+}
+
 async function handleTrivia(sock, msg, ctx) {
     const { chatId, senderJid, text, trusted, commandPrefix } = ctx;
     if (!await gameAllowed(sock, msg, ctx, "trivia")) {
@@ -4269,8 +4707,16 @@ async function handleTrivia(sock, msg, ctx) {
         await reply(sock, msg, game.loading ? "The trivia question was cancelled." : `The trivia question was cancelled. The answer was ${triviaAnswerText(game)}.`);
         return;
     }
+    if (argument === "hint") {
+        if (!game || game.loading) {
+            await reply(sock, msg, game ? "The trivia question is loading. Please wait." : `There is no trivia question in progress. Start one with ${commandPrefix}trivia.`);
+            return;
+        }
+        await reply(sock, msg, await limitedHint(game, async () => triviaHint(game)));
+        return;
+    }
     if (argument) {
-        await reply(sock, msg, `Usage: ${commandPrefix}trivia [cancel]`);
+        await reply(sock, msg, `Usage: ${commandPrefix}trivia [hint|cancel]`);
         return;
     }
 
@@ -4335,6 +4781,7 @@ async function handleTriviaAnswer(sock, msg, chatId, senderJid, text) {
             text: `${tag(senderJid)} got it first. The answer was ${triviaAnswerText(game)}.`,
             mentions: [senderJid]
         });
+        await casino.award(sock, chatId, senderJid, "trivia", { level: game.difficulty, hints: game.hintsUsed });
         return true;
     }
 
@@ -4346,7 +4793,7 @@ async function handleTriviaAnswer(sock, msg, chatId, senderJid, text) {
 }
 
 // chess keeps its own games, it only borrows the timer and tag helpers from here, plus the saved map so a restart doesnt wipe its games
-const chess = chessgame.create({ gameAllowed, canStartGame, armTimer, clearGameTimers, tag, GameMap: SavedMap });
+const chess = chessgame.create({ gameAllowed, canStartGame, armTimer, clearGameTimers, tag, limitedHint, maxHints: MAX_HINTS, GameMap: SavedMap });
 
 const EXTRA_COMMANDS = {
     "!coin": handleCoin,
@@ -4413,6 +4860,10 @@ async function handleAnswer(sock, msg, { chatId, senderJid, text }) {
         return true;
     }
 
+    if (!text.trim().startsWith("!")) {
+        casino.trickle(sock, chatId, senderJid).catch(error => log.error("casino", "Could not add chat points:", error));
+    }
+
     const decryptGame = decryptGames.get(chatId);
     if (
         decryptGame &&
@@ -4447,6 +4898,7 @@ async function handleAnswer(sock, msg, { chatId, senderJid, text }) {
                 mentions: [senderJid]
             });
             eggs.event("decryptclean", { sock, chatId, when: !decryptGame.hintsUsed });
+            await casino.award(sock, chatId, senderJid, "decrypt", { hints: decryptGame.hintsUsed });
         }
         return true;
     }
@@ -4484,6 +4936,7 @@ async function handleAnswer(sock, msg, { chatId, senderJid, text }) {
                 mentions: [senderJid]
             });
             eggs.event("mathfast", { sock, chatId, when: Date.now() - (mathGame.startedAt || 0) < 2000 });
+            await casino.award(sock, chatId, senderJid, "math", { level: mathGame.level, hints: mathGame.hintsUsed });
         }
         return true;
     }
@@ -4528,7 +4981,7 @@ async function handleCommand(sock, msg, ctx) {
     }
 }
 
-async function handleCommandNow(sock, msg, { chatId, senderJid, text, isGroup, trusted, commandPrefix }) {
+async function handleCommandNow(sock, msg, { chatId, senderJid, text, isGroup, trusted, groupAdmin, commandPrefix }) {
     // The original game commands know nothing about the extra games, so check here.
     if (extraGamesEnabled()) {
         const [name, action] = text.trim().split(/\s+/);
@@ -4536,7 +4989,7 @@ async function handleCommandNow(sock, msg, { chatId, senderJid, text, isGroup, t
         const extraGame = name === "!tournament" ? activeExtraGame(chatId) : blockingExtraGame(chatId, senderJid);
         if (
             extraGame &&
-            ((name === "!decrypt" && action !== "hint") || (name === "!math" && action !== "cancel") || (name === "!tournament" && action === "create"))
+            ((name === "!decrypt" && action !== "hint") || (name === "!math" && action !== "cancel" && action !== "hint") || (name === "!tournament" && action === "create"))
         ) {
             await reply(sock, msg, `Finish the current ${extraGame} game before starting another game.`);
             return true;
@@ -4789,6 +5242,20 @@ async function handleCommandNow(sock, msg, { chatId, senderJid, text, isGroup, t
             return true;
         }
 
+        if (wanted === "hint") {
+            const game = activeMathGames.get(chatId);
+            if (!game) {
+                await reply(sock, msg, `There is no math game in progress. Start one with ${commandPrefix}math.`);
+                return true;
+            }
+            if (game.tournamentRound) {
+                await reply(sock, msg, "There are no hints in a tournament.");
+                return true;
+            }
+            await reply(sock, msg, await limitedHint(game, async () => mathHint(game)));
+            return true;
+        }
+
         if (!getGroupSetting(chatId, "gamesenabled")) {
             await reply(sock, msg, "A moderator has disabled games in this group.");
             return true;
@@ -4810,7 +5277,7 @@ async function handleCommandNow(sock, msg, { chatId, senderJid, text, isGroup, t
 
         // !math [easy|medium|hard|impossible|asian], no level means a random one
         if (wanted && !MATH_LEVELS.includes(wanted)) {
-            await reply(sock, msg, `Usage: ${commandPrefix}math [${MATH_LEVELS.join("|")}|cancel]`);
+            await reply(sock, msg, `Usage: ${commandPrefix}math [${MATH_LEVELS.join("|")}|hint|cancel]`);
             return true;
         }
 
@@ -4823,6 +5290,12 @@ async function handleCommandNow(sock, msg, { chatId, senderJid, text, isGroup, t
         if (await startMathGame(sock, chatId, null, wanted)) {
             lastMathStart.set(chatId, { at: Date.now(), by: senderJid });
         }
+        return true;
+    }
+
+    const casinoName = text.trim().split(/\s+/)[0].toLowerCase();
+    if (Object.hasOwn(casino.COMMANDS, casinoName)) {
+        await casino.COMMANDS[casinoName](sock, msg, { chatId, senderJid, text, isGroup, trusted, groupAdmin, commandPrefix });
         return true;
     }
 

@@ -8,6 +8,7 @@ const { reply } = require("./utils.js");
 const eggs = require("./eggs.js");
 const { log } = require("./logging.js");
 const { findMove, LEVELS } = require("./chessengine.js");
+const casino = require("./casino.js");
 
 const LOBBY_MS = 2 * 60 * 1000;
 const IDLE_MS = 10 * 60 * 1000;
@@ -172,8 +173,11 @@ function playText(chess, text) {
 // the game itself
 
 
-function create({ gameAllowed, canStartGame, armTimer, clearGameTimers, tag, GameMap = Map }) {
+const PIECE_NAMES = { p: "pawn", n: "knight", b: "bishop", r: "rook", q: "queen", k: "king" };
+
+function create({ gameAllowed, canStartGame, armTimer, clearGameTimers, tag, limitedHint, maxHints, GameMap = Map }) {
     const chessGames = new GameMap();
+    const hintingNow = new WeakSet();
 
     function isActive(chatId) {
         return chessGames.has(chatId);
@@ -261,12 +265,47 @@ function create({ gameAllowed, canStartGame, armTimer, clearGameTimers, tag, Gam
             result += ` ${who} (${colourOf(winner)}) wins.`;
         }
         await sendBoard(sock, chatId, game, result, mentionsFor(game, 0, 1));
+        if (winner !== null && winner !== undefined && game.players[winner]) {
+            await casino.award(sock, chatId, game.players[winner], game.vsBot ? "chessbot" : "chess", { level: game.level, hints: game.hintsUsed });
+        }
     }
 
     function turnText(game) {
         const side = game.chess.turn() === "w" ? 0 : 1;
         const check = game.chess.inCheck() ? " Check!" : "";
         return `${nameOf(game, side)} to move (${colourOf(side)}).${check}`;
+    }
+
+    async function chessHint(game) {
+        if (hintingNow.has(game)) {
+            return "Still thinking of a hint. Give me a moment.";
+        }
+
+        hintingNow.add(game);
+        try {
+            const fen = game.chess.fen();
+            let picked = game.hintMove && game.hintMove.fen === fen ? game.hintMove.move : null;
+            if (!picked) {
+                picked = await findMove(fen, "medium");
+                game.hintMove = { fen, move: picked };
+            }
+
+            const move = new Chess(fen).move({
+                from: picked.slice(0, 2),
+                to: picked.slice(2, 4),
+                promotion: picked.slice(4, 5) || undefined
+            });
+            game.hintsUsed = (game.hintsUsed || 0) + 1;
+            if (game.hintsUsed === 1) {
+                return `Hint 1/${maxHints}: think about moving your ${PIECE_NAMES[move.piece]}.`;
+            }
+            return `Hint 2/${maxHints}: try ${move.san}.`;
+        } catch (error) {
+            log.error("games", "couldnt make a chess hint:", error.message);
+            return "I could not come up with a hint right now.";
+        } finally {
+            hintingNow.delete(game);
+        }
     }
 
     // the bot works out its move and plays it, then the board goes out with everything that happened
@@ -472,6 +511,24 @@ function create({ gameAllowed, canStartGame, armTimer, clearGameTimers, tag, Gam
             return;
         }
 
+        if (action === "hint") {
+            if (!playing || !isPlayer) {
+                await reply(sock, msg, "You're not in a chess game right now.");
+                return;
+            }
+            if (!game.vsBot) {
+                await reply(sock, msg, "Hints only work in games against me.");
+                return;
+            }
+            const side = game.players[0] === senderJid ? 0 : 1;
+            if ((game.chess.turn() === "w" ? 0 : 1) !== side) {
+                await reply(sock, msg, "It's not your turn yet.");
+                return;
+            }
+            await reply(sock, msg, await limitedHint(game, () => chessHint(game)));
+            return;
+        }
+
         if (action === "draw") {
             if (!playing || !isPlayer) {
                 await reply(sock, msg, "You're not in a chess game right now.");
@@ -566,7 +623,7 @@ function create({ gameAllowed, canStartGame, armTimer, clearGameTimers, tag, Gam
         }
 
         if (action) {
-            await reply(sock, msg, `Usage: ${commandPrefix}chess [join | ai [easy|medium|hard] [white|black] | resign | draw | board | cancel]`);
+            await reply(sock, msg, `Usage: ${commandPrefix}chess [join | ai [easy|medium|hard] [white|black] | resign | draw | hint | board | cancel]`);
             return;
         }
 
@@ -617,6 +674,7 @@ function create({ gameAllowed, canStartGame, armTimer, clearGameTimers, tag, Gam
                 pgn: game.chess.pgn(),
                 last: game.last ? { from: game.last.from, to: game.last.to, san: game.last.san } : null,
                 drawOffer: game.drawOffer ?? null,
+                hintsUsed: game.hintsUsed || 0,
                 lastMoveAt: game.lastMoveAt
             };
         }
@@ -644,6 +702,7 @@ function create({ gameAllowed, canStartGame, armTimer, clearGameTimers, tag, Gam
                     chess,
                     last: s.last || null,
                     drawOffer: s.drawOffer ?? null,
+                    hintsUsed: s.hintsUsed || 0,
                     timeout: null,
                     idleTimeout: null
                 };

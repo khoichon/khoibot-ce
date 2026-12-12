@@ -14,13 +14,15 @@ const { keepBrokenCopy } = require("./backup.js");
 
 const { getText, reply, recentKeys } = require("./utils.js");
 const eggs = require("./eggs.js");
-const { log, nameFor } = require("./logging.js");
+const { log, nameFor, mediaLabel } = require("./logging.js");
 const aitools = require("./aitools.js");
 const animation = require("./animation.js");
+const soundsticker = require("./soundsticker.js");
 const ttsFonts = require("./ttsfonts.js");
 const stickerEdit = require("./stickeredit.js");
 const ttscss = require("./ttscss.js");
-const { getGroupSetting, isTrusted, getTrusted } = require("./config.js");
+const ttssearch = require("./ttssearch.js");
+const { getGroupSetting, isTrusted, getTrusted, scopeOf } = require("./config.js");
 
 // schedules, bans and warnings are kept here instead of in the config doc, so the storage backends dont need to know about them.
 const STATE_FILE = path.join(__dirname, "extras-state.json");
@@ -466,60 +468,6 @@ function captionText(message) {
         : null;
 }
 
-function findImage(msg) {
-    const message = msg.message;
-    if (message?.imageMessage) {
-        return { image: { key: msg.key, message: { imageMessage: message.imageMessage } } };
-    }
-
-    const context = message?.extendedTextMessage?.contextInfo;
-    const quoted = context?.quotedMessage;
-    if (quoted?.imageMessage) {
-        return {
-            image: {
-                key: {
-                    remoteJid: msg.key.remoteJid,
-                    id: context.stanzaId,
-                    participant: context.participant,
-                    fromMe: false
-                },
-                message: { imageMessage: quoted.imageMessage }
-            }
-        };
-    }
-
-    if (message?.videoMessage || quoted?.videoMessage) {
-        return { video: true };
-    }
-
-    return null;
-}
-
-async function handleSticker(sock, msg, { commandPrefix }) {
-    const found = findImage(msg);
-    if (!found) {
-        await reply(sock, msg, `Reply to an image with ${commandPrefix}sticker, or send an image with ${commandPrefix}sticker as its caption.`);
-        return;
-    }
-    if (found.video) {
-        await reply(sock, msg, "Only images are supported by this command. For videos and GIFs, use !animsticker.");
-        return;
-    }
-
-    try {
-        const buffer = await downloadCapped(sock, found.image);
-        const sticker = await toStickerBuffer(buffer);
-        await sock.sendMessage(msg.key.remoteJid, { sticker }, { quoted: msg });
-    } catch (error) {
-        if (error.code === "TOO_LARGE") {
-            await reply(sock, msg, "That image is too large (20 MB maximum).");
-            return;
-        }
-        log.error("extras", "Sticker error:", error);
-        await reply(sock, msg, "The sticker could not be created. The image may have expired, so please send it again.");
-    }
-}
-
 async function downloadCapped(sock, source) {
     const limit = animation.VIDEO_MAX_INPUT_BYTES;
     const stream = await downloadMediaMessage(
@@ -629,10 +577,10 @@ async function handleEdit(sock, msg, { text, commandPrefix }) {
 
 
 // ============================================================
-// !animsticker
-// A video or GIF becomes an animated sticker (reply to it, or send it with the
+// !sticker
+// An image becomes a sticker and a video or GIF becomes an animated one (reply to it, or send it with the
 // command as the caption). Images can be combined into a slideshow:
-//   !animsticker add   (on each image or sticker, 2 to 8)  then  !animsticker done
+//   !sticker add   (on each image or sticker, 2 to 8)  then  !sticker done
 // Animated text stickers are made with !ts <text> -anim <style>.
 // ============================================================
 
@@ -681,10 +629,16 @@ async function sendAnimated(sock, msg, sticker) {
     await sock.sendMessage(msg.key.remoteJid, { sticker, isAnimated: true }, { quoted: msg });
 }
 
-async function handleAnimSticker(sock, msg, { text, commandPrefix }) {
+function wantsAnimatedSticker(msg, text) {
+    const action = argsOf(text).split(/\s+/)[0].toLowerCase();
+    return action === "done" || findMedia(msg)?.kind === "video";
+}
+
+async function handleSticker(sock, msg, { text, commandPrefix }) {
     const usage = [
-        `Videos and GIFs: reply to one with ${commandPrefix}animsticker, or send it with ${commandPrefix}animsticker as the caption.`,
-        `Slideshow: use ${commandPrefix}animsticker add on 2 to ${SLIDESHOW_MAX_IMAGES} images or stickers (reply to each, or send an image with it as the caption), then ${commandPrefix}animsticker done. Use ${commandPrefix}animsticker cancel to start over.`,
+        `Images: reply to one with ${commandPrefix}sticker, or send it with ${commandPrefix}sticker as the caption.`,
+        `Videos and GIFs: the same, and it comes back as an animated sticker.`,
+        `Slideshow: use ${commandPrefix}sticker add on 2 to ${SLIDESHOW_MAX_IMAGES} images or stickers (reply to each, or send an image with it as the caption), then ${commandPrefix}sticker done. Use ${commandPrefix}sticker cancel to start over.`,
         `Animated text: ${commandPrefix}ts <text> -anim <${animation.STYLES.join("|")}>`
     ].join("\n");
 
@@ -702,7 +656,7 @@ async function handleAnimSticker(sock, msg, { text, commandPrefix }) {
             const session = slideshows.get(sessionKey);
             if (!session || session.expires < Date.now() || session.images.length < 2) {
                 slideshows.delete(sessionKey);
-                await reply(sock, msg, `Add at least 2 images first with ${commandPrefix}animsticker add.`);
+                await reply(sock, msg, `Add at least 2 images first with ${commandPrefix}sticker add.`);
                 return;
             }
             slideshows.delete(sessionKey);
@@ -715,7 +669,7 @@ async function handleAnimSticker(sock, msg, { text, commandPrefix }) {
 
         if (action === "add") {
             if (!media || (media.kind !== "image" && media.kind !== "sticker")) {
-                await reply(sock, msg, `Reply to an image or a sticker with ${commandPrefix}animsticker add, or send an image with it as the caption.`);
+                await reply(sock, msg, `Reply to an image or a sticker with ${commandPrefix}sticker add, or send an image with it as the caption.`);
                 return;
             }
             let session = slideshows.get(sessionKey);
@@ -723,13 +677,13 @@ async function handleAnimSticker(sock, msg, { text, commandPrefix }) {
                 session = { images: [] };
             }
             if (session.images.length >= SLIDESHOW_MAX_IMAGES) {
-                await reply(sock, msg, `A slideshow can have at most ${SLIDESHOW_MAX_IMAGES} images. Use ${commandPrefix}animsticker done.`);
+                await reply(sock, msg, `A slideshow can have at most ${SLIDESHOW_MAX_IMAGES} images. Use ${commandPrefix}sticker done.`);
                 return;
             }
             session.images.push(await download(sock, media));
             session.expires = Date.now() + SLIDESHOW_TTL_MS;
             slideshows.set(sessionKey, session);
-            await reply(sock, msg, `Added image ${session.images.length} of ${SLIDESHOW_MAX_IMAGES}. Use ${commandPrefix}animsticker done when you are finished.`);
+            await reply(sock, msg, `Added image ${session.images.length} of ${SLIDESHOW_MAX_IMAGES}. Use ${commandPrefix}sticker done when you are finished.`);
             return;
         }
 
@@ -738,21 +692,42 @@ async function handleAnimSticker(sock, msg, { text, commandPrefix }) {
             return;
         }
         if (media.kind === "sticker") {
-            await reply(sock, msg, `That is already a sticker. To combine stickers into a slideshow, use ${commandPrefix}animsticker add on each of them.`);
+            await reply(sock, msg, `That is already a sticker. To combine stickers into a slideshow, use ${commandPrefix}sticker add on each of them.`);
+            return;
+        }
+        if (media.size > animation.VIDEO_MAX_INPUT_BYTES) {
+            await reply(sock, msg, `The ${media.kind === "image" ? "image" : "video"} is too large (20 MB maximum).`);
             return;
         }
 
         if (media.kind === "image") {
-            await reply(sock, msg, `For a single image use ${commandPrefix}sticker. To combine images, use ${commandPrefix}animsticker add on each of them.`);
-            return;
-        }
-        if (media.size > animation.VIDEO_MAX_INPUT_BYTES) {
-            await reply(sock, msg, "The video is too large (20 MB maximum).");
+            const sticker = await toStickerBuffer(await download(sock, media));
+            await sock.sendMessage(msg.key.remoteJid, { sticker }, { quoted: msg });
             return;
         }
 
-        const { buffer, reduced } = await animation.exclusive(async () => animation.videoToWebp(await download(sock, media)));
-        await sendAnimated(sock, msg, buffer);
+        const sound = soundsticker.soundStickersEnabled();
+        const { buffer, reduced, audio } = await animation.exclusive(async () => {
+            const video = await download(sock, media);
+            const made = await animation.videoToWebp(video);
+            return { ...made, audio: sound ? await animation.videoToOpus(video, made.seconds) : null };
+        });
+        let sent = false;
+        if (sound && !audio) {
+            log.info("extras", "That video has no sound the bot could use, so it is a normal animated sticker");
+        }
+        if (audio) {
+            try {
+                await soundsticker.sendSoundSticker(sock, msg.key.remoteJid, buffer, audio.buffer, audio.seconds);
+                log.info("extras", `Sent a sound sticker with ${audio.seconds}s of sound`);
+                sent = true;
+            } catch (error) {
+                log.error("extras", "Could not send a sound sticker, sending it without sound:", error);
+            }
+        }
+        if (!sent) {
+            await sendAnimated(sock, msg, buffer);
+        }
         if (reduced) {
             await reply(sock, msg, "The video was shortened and its quality lowered so that it fits in a sticker.");
         }
@@ -763,10 +738,10 @@ async function handleAnimSticker(sock, msg, { text, commandPrefix }) {
             log.error("extras", "ffmpeg is not installed:", error.message);
             await reply(sock, msg, "Videos cannot be converted because ffmpeg is not installed on the bot's machine.");
         } else if (error.code === "TOO_LARGE") {
-            await reply(sock, msg, "The video is too large (20 MB maximum).");
+            await reply(sock, msg, "That file is too large (20 MB maximum).");
         } else {
-            log.error("extras", "Animated sticker error:", error);
-            await reply(sock, msg, "The animated sticker could not be created. The file may have expired or be too large, so please send it again.");
+            log.error("extras", "Sticker error:", error);
+            await reply(sock, msg, "The sticker could not be created. The file may have expired or be too large, so please send it again.");
         }
     }
 }
@@ -823,9 +798,22 @@ async function handleQuote(sock, msg, { text, commandPrefix }) {
 
 //!tts
 
-async function handleTts(sock, msg, { text, commandPrefix }) {
+async function handleTts(sock, msg, { text, commandPrefix, trusted }) {
     const quoted = quotedText(msg);
     const args = argsOf(text);
+    if (/^listaccents\s*$/i.test(args || "")) {
+        await reply(sock, msg, aitools.voiceList(commandPrefix));
+        return;
+    }
+    const setDefault = /^setdefault(?:\s+(\S+))?\s*$/i.exec(args || "");
+    if (setDefault) {
+        if (!trusted) {
+            await reply(sock, msg, "You aren't trusted.");
+            return;
+        }
+        await reply(sock, msg, aitools.ttsDefaultCommand(setDefault[1], `${commandPrefix}tts setdefault`));
+        return;
+    }
     if (!args && !quoted) {
         await reply(sock, msg, `Usage: ${commandPrefix}tts [accent or language] <text>\nAlternatively, reply to a message with ${commandPrefix}tts.`);
         return;
@@ -1817,7 +1805,7 @@ async function handleMuteUser(sock, msg, ctx) {
         const before = state.userMutes.length;
         state.userMutes = state.userMutes.filter(mute => !(mute.chatId === chatId && mute.ids.some(id => ids.includes(id))));
         saveState();
-        await reply(sock, msg, state.userMutes.length !== before ? "Unmuted. Their messages won't be deleted anymore." : "That person isn't muted.");
+        await reply(sock, msg, state.userMutes.length !== before ? "Unshushed. Their messages won't be deleted anymore." : "That person isn't shushed.");
         return;
     }
 
@@ -1832,7 +1820,7 @@ async function handleMuteUser(sock, msg, ctx) {
 
     const reason = words.join(" ").trim().slice(0, 200);
     if (!reason) {
-        await reply(sock, msg, `Give a reason for the mute: ${commandPrefix}shush [time] @user <reason>.`);
+        await reply(sock, msg, `Give a reason for the shush: ${commandPrefix}shush [time] @user <reason>.`);
         return;
     }
 
@@ -1845,12 +1833,12 @@ async function handleMuteUser(sock, msg, ctx) {
     const ids = idsOfMember(member);
     const me = [sock.user?.id, sock.user?.lid].filter(Boolean).map(userPart);
     if (ids.some(id => me.includes(id))) {
-        await reply(sock, msg, eggs.selfLine("mute", msg.key.remoteJid, "I can't mute myself."));
+        await reply(sock, msg, eggs.selfLine("mute", msg.key.remoteJid, "I can't shush myself."));
         return;
     }
     const memberTrusted = [member.id, member.lid, member.phoneNumber, member.jid].some(id => isTrusted(id));
     if (member.admin || memberTrusted) {
-        await reply(sock, msg, "Group admins and trusted users can't be muted.");
+        await reply(sock, msg, "Group admins and trusted users can't be shushed.");
         return;
     }
     if (!(await botIsAdmin(sock, chatId))) {
@@ -1864,7 +1852,7 @@ async function handleMuteUser(sock, msg, ctx) {
 
     const how = duration ? ` for ${describeDuration(duration)}` : "";
     await sock.sendMessage(chatId, {
-        text: `@${userPart(member.id)} has been muted${how}. I'll delete their messages until then.\nReason: ${reason}`,
+        text: `@${userPart(member.id)} has been shushed${how}. I'll delete their messages until then.\nReason: ${reason}`,
         mentions: [member.id]
     });
 }
@@ -2486,7 +2474,8 @@ function cleanWarns() {
 
 // a person can have a lid and a phone number, so match any id they have
 function warnEntryFor(chatId, ids) {
-    return state.warns.find(entry => entry.chatId === chatId && entry.ids.some(id => ids.includes(id)));
+    const scope = scopeOf(chatId);
+    return state.warns.find(entry => (entry.chatId === scope || entry.chatId === chatId) && entry.ids.some(id => ids.includes(id)));
 }
 
 // every id a group member has, so the same person is found whichever one shows up
@@ -2538,7 +2527,7 @@ async function warnGuard(sock, msg, { chatId, isGroup, trusted, groupAdmin }, { 
         return false;
     }
     if (checkToggle && getGroupSetting(chatId, "warntoggle") === false) {
-        await reply(sock, msg, "The warn commands are turned off in this group. Use !mod warntoggle true to turn them on.");
+        await reply(sock, msg, "The warn commands are turned off in this group. Use !mod warnenabled true to turn them on.");
         return false;
     }
     return true;
@@ -2549,9 +2538,10 @@ async function warnGuard(sock, msg, { chatId, isGroup, trusted, groupAdmin }, { 
 async function giveWarning(sock, chatId, member, ids, reason, isStaff, amount = 1) {
     let entry = warnEntryFor(chatId, ids);
     if (!entry) {
-        entry = { chatId, ids, jid: member.id, times: [] };
+        entry = { chatId: scopeOf(chatId), ids, jid: member.id, times: [] };
         state.warns.push(entry);
     }
+    entry.chatId = scopeOf(chatId);
     entry.ids = [...new Set([...entry.ids, ...ids])];
     entry.jid = member.id;
     const now = Date.now();
@@ -2610,12 +2600,12 @@ async function giveWarning(sock, chatId, member, ids, reason, isStaff, amount = 
         done.push(`banned from using the bot${duration ? ` for ${describeDuration(duration)}` : ""}`);
     }
 
-    if (actions.includes("mute")) {
+    if (actions.includes("shush")) {
         if (await botIsAdmin(sock, chatId)) {
             const duration = getGroupSetting(chatId, "warnbanduration");
             state.userMutes = state.userMutes.filter(mute => !(mute.chatId === chatId && mute.ids.some(id => ids.includes(id))));
             state.userMutes.push({ chatId, ids, jid: member.id, until: duration ? Date.now() + duration : null, reason: `Reached the warning limit (${count}/${limit})`, by: null, at: Date.now() });
-            done.push(`muted${duration ? ` for ${describeDuration(duration)}` : ""}`);
+            done.push(`shushed${duration ? ` for ${describeDuration(duration)}` : ""}`);
         } else {
             muteFailed = true;
         }
@@ -2629,14 +2619,14 @@ async function giveWarning(sock, chatId, member, ids, reason, isStaff, amount = 
 
     // the kick or the mute was the only action and it failed, so nothing happened yet. the next warning tries it again
     if (!done.length) {
-        await say(`${tag} has reached ${count}/${limit} warnings, but I couldn't ${kickFailed ? "remove them" : "mute them"}. Make sure I'm a group administrator.`);
+        await say(`${tag} has reached ${count}/${limit} warnings, but I couldn't ${kickFailed ? "remove them" : "shush them"}. Make sure I'm a group administrator.`);
         return;
     }
 
     saveState();
 
     const result = done.join(" and ");
-    const problem = kickFailed ? "remove them from the group" : muteFailed ? "mute them" : "";
+    const problem = kickFailed ? "remove them from the group" : muteFailed ? "shush them" : "";
     if (problem) {
         await say(`${tag} has been warned${times} (${count}/${limit}) and ${result}, but I couldn't ${problem}. Make sure I'm a group administrator.`);
     } else {
@@ -2775,6 +2765,114 @@ async function curseDeleted(sock, msg, { chatId, senderJid }) {
     }
 }
 
+const spamWindows = new Map();
+const SPAM_ACTION_GAP_MS = 30 * 1000;
+
+function spamLimits(chatId) {
+    if (getGroupSetting(chatId, "raidmode")) {
+        return { count: 3, seconds: 5 };
+    }
+    return spamSettings(chatId);
+}
+
+function spamSettings(chatId) {
+    const base = { count: getGroupSetting(chatId, "spammessages"), seconds: getGroupSetting(chatId, "spamseconds") };
+    return {
+        count: Number.isInteger(base.count) ? base.count : envNumber("SPAM_MESSAGES", 6, 2, 50),
+        seconds: Number.isInteger(base.seconds) ? base.seconds : envNumber("SPAM_SECONDS", 8, 2, 120)
+    };
+}
+
+function spamKind(msg) {
+    const label = mediaLabel(msg.message);
+    if (!label) {
+        return "messages";
+    }
+    return label.includes("sticker") ? "stickers" : "media";
+}
+
+async function spamCheck(sock, msg, { chatId, senderJid, trusted, groupAdmin }) {
+    if (!getGroupSetting(chatId, "antispam") && !getGroupSetting(chatId, "raidmode")) {
+        return false;
+    }
+    if (trusted || groupAdmin) {
+        return false;
+    }
+    if (!getGroupSetting(chatId, "raidmode") && !getGroupSetting(chatId, "spamcounts").includes(spamKind(msg))) {
+        return false;
+    }
+
+    const { count, seconds } = spamLimits(chatId);
+    const now = Date.now();
+    const key = `${chatId}|${userPart(senderJid)}`;
+    const entry = spamWindows.get(key) || { recent: [], actedAt: 0 };
+    entry.recent = entry.recent.filter(item => now - item.time < seconds * 1000);
+    entry.recent.push({ time: now, key: msg.key });
+    spamWindows.set(key, entry);
+
+    if (spamWindows.size > 2000) {
+        for (const [oldKey, old] of spamWindows) {
+            if (now - (old.recent[old.recent.length - 1]?.time ?? 0) > 60 * 1000 && now - old.actedAt > SPAM_ACTION_GAP_MS) {
+                spamWindows.delete(oldKey);
+            }
+        }
+    }
+
+    if (entry.recent.length <= count) {
+        return false;
+    }
+
+    const flood = entry.recent.map(item => item.key);
+    entry.recent = [];
+
+    const botIsAdminNow = await botIsAdmin(sock, chatId);
+    if (botIsAdminNow) {
+        for (const floodKey of flood) {
+            try {
+                await sock.sendMessage(chatId, { delete: floodKey });
+            } catch (error) {
+                log.error("extras", "Could not delete a flood message:", error);
+            }
+        }
+    }
+    log.info("mod", `Antispam: ${botIsAdminNow ? "deleted" : "could not delete (bot is not an admin)"} ${flood.length} messages from ${msg.pushName || senderJid}`);
+
+    if (now - entry.actedAt < SPAM_ACTION_GAP_MS) {
+        return true;
+    }
+    entry.actedAt = now;
+
+    const action = getGroupSetting(chatId, "spamaction");
+    if (action === "delete") {
+        return true;
+    }
+
+    const member = await findMember(sock, chatId, senderJid);
+    if (!member) {
+        return true;
+    }
+    const ids = idsOfMember(member);
+
+    if (action === "warn") {
+        if (getGroupSetting(chatId, "warntoggle") !== false) {
+            await giveWarning(sock, chatId, member, ids, "Spamming.", false);
+        }
+        return true;
+    }
+
+    if (action === "shush" && botIsAdminNow) {
+        const duration = getGroupSetting(chatId, "spamduration");
+        state.userMutes = state.userMutes.filter(mute => !(mute.chatId === chatId && mute.ids.some(id => ids.includes(id))));
+        state.userMutes.push({ chatId, ids, jid: member.id, until: duration ? Date.now() + duration : null, reason: "Spamming", by: null, at: Date.now() });
+        saveState();
+        await sock.sendMessage(chatId, {
+            text: `@${userPart(member.id)} has been shushed${duration ? ` for ${describeDuration(duration)}` : ""} for spamming. I'll delete their messages until then.`,
+            mentions: [member.id]
+        });
+    }
+    return true;
+}
+
 async function handleUnwarn(sock, msg, ctx) {
     const { chatId, text, commandPrefix } = ctx;
     if (!(await warnGuard(sock, msg, ctx))) {
@@ -2857,11 +2955,11 @@ async function handleModlog(sock, msg, ctx) {
         return [head, ...reasons].join("\n");
     };
 
-    const muteLine = mute => `${mute.reason} (${mute.until === null ? "until unmuted" : `${describeDuration(mute.until - Date.now())} left`})`;
+    const muteLine = mute => `${mute.reason} (${mute.until === null ? "until unshushed" : `${describeDuration(mute.until - Date.now())} left`})`;
 
     // no one picked means everyone in the group who has warnings or a mute
     if (!target) {
-        const warned = state.warns.filter(entry => entry.chatId === chatId);
+        const warned = state.warns.filter(entry => entry.chatId === scopeOf(chatId) || entry.chatId === chatId);
         const muted = state.userMutes.filter(mute => mute.chatId === chatId);
         if (!warned.length && !muted.length) {
             await reply(sock, msg, "Nothing in the mod log for this group.");
@@ -2873,10 +2971,10 @@ async function handleModlog(sock, msg, ctx) {
             parts.push(`Warnings:\n${warned.map(warnLine).join("\n")}`);
         }
         if (muted.length) {
-            parts.push(`Muted:\n${muted.map(mute => `@${userPart(mute.jid)}: ${muteLine(mute)}`).join("\n")}`);
+            parts.push(`Shushed:\n${muted.map(mute => `@${userPart(mute.jid)}: ${muteLine(mute)}`).join("\n")}`);
         }
         await sock.sendMessage(chatId, {
-            text: `Mod log for this group:\n\n${parts.join("\n\n")}`,
+            text: `Mod log for this ${scopeOf(chatId) === chatId ? "group" : "community"}:\n\n${parts.join("\n\n")}`,
             mentions: [...warned.map(entry => entry.jid), ...muted.map(mute => mute.jid)]
         });
         return;
@@ -2893,7 +2991,7 @@ async function handleModlog(sock, msg, ctx) {
     const mute = state.userMutes.find(other => other.chatId === chatId && other.ids.some(id => ids.includes(id)));
     const tag = `@${userPart(member.id)}`;
     if (!entry && !mute) {
-        await sock.sendMessage(chatId, { text: `${tag} has no warnings or mutes.`, mentions: [member.id] });
+        await sock.sendMessage(chatId, { text: `${tag} has no warnings and isn't shushed.`, mentions: [member.id] });
         return;
     }
 
@@ -2907,7 +3005,7 @@ async function handleModlog(sock, msg, ctx) {
         parts.push(`${tag} has ${entry.times.length}/${limit} warnings:\n${reasonLines.join("\n")}`);
     }
     if (mute) {
-        parts.push(`${tag} is muted: ${muteLine(mute)}`);
+        parts.push(`${tag} is shushed: ${muteLine(mute)}`);
     }
     await sock.sendMessage(chatId, { text: parts.join("\n\n"), mentions: [member.id] });
 }
@@ -3092,6 +3190,7 @@ const handleRoast = (sock, msg, context) => handleBanter("roast", sock, msg, con
 const handleCompliment = (sock, msg, context) => handleBanter("compliment", sock, msg, context);
 
 const COMMANDS = {
+    "!ttssearch": ttssearch.handleTtssearch,
     "!fact": handleFact,
     "!joke": handleJoke,
     "!roast": handleRoast,
@@ -3105,7 +3204,7 @@ const COMMANDS = {
     "!tts": handleTts,
     "!tscss": handleTtscss,
     "!sticker": handleSticker,
-    "!animsticker": handleAnimSticker,
+    "!animsticker": handleSticker,
     "!edit": handleEdit,
     "!automute": handleAutoMute,
     "!autounmute": handleAutoMute,
@@ -3144,4 +3243,4 @@ async function handleCommand(sock, msg, ctx) {
     return true;
 }
 
-module.exports = { init, handleCommand, captionText, extraCommandsEnabled, isBanned, isUserMuted, parseBanTime, describeDuration, curseDeleted, curseSettings, isForceBanned, forceBanCommand, addMember, isBlacklisted, blacklistCommand };
+module.exports = { init, handleCommand, captionText, wantsAnimatedSticker, extraCommandsEnabled, isBanned, isUserMuted, parseBanTime, describeDuration, curseDeleted, curseSettings, spamSettings, spamCheck, isForceBanned, forceBanCommand, addMember, isBlacklisted, blacklistCommand };

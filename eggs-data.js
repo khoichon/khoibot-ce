@@ -1,6 +1,8 @@
 const AFTER = {
     summarise: { every: 30, lines: ["tl;dr, you could have scrolled up."] },
     translate: { every: 100, lines: ["(translated, don't ask me again)"] },
+    ttssearch: { every: 100, lines: ["i hope that voice is worth it."] },
+    casino: { every: 100, lines: ["the house always wins, eventually."] },
     tscss: { every: 100, lines: ["css is my love language. <3"] },
     edit: { every: 100, lines: ["nice edit! i've seen worse."] },
     sticker: { every: 100, lines: ["the sticker is now stuck. what have you done."] },
@@ -15,6 +17,8 @@ const AFTER = {
     cat: { every: 100, lines: ["the cat is not impressed."] },
     dog: { every: 100, lines: ["whose a good doggy?"] },
     meme: { every: 100, lines: ["this is the one."] },
+    calc: { every: 100, lines: ["the numbers have been crunched."] },
+    func: { every: 100, lines: ["a function, a function everywhere."] },
     docs: { every: 50, lines: ["yes, there are docs. no, nobody reads them. (why does a bot even have docs???)"] },
     plane: { every: 100, lines: ["plane facts: it flies, if you didn't already know"] },
     websearch: { every: 100, lines: ["i searched so you don't have to :)"] },
@@ -53,7 +57,8 @@ const AFTER = {
     messagedelay: { every: 100, lines: ["patience is a virtue."], staff: true },
     messagecooldown: { every: 100, lines: ["chill."], staff: true },
     bot: { every: 100, lines: ["going quiet. (not really)"], staff: true },
-    slowmode: { every: 100, lines: ["slow and steady wins the race"], staff: true }
+    slowmode: { every: 100, lines: ["slow and steady wins the race"], staff: true },
+    deletelog: { every: 100, lines: ["the evidence is always there."], staff: true }
 };
 
 const EVENTS = {
@@ -69,7 +74,7 @@ const EVENTS = {
     anagramfast: { line: "faster than my creator!" },
     decryptclean: { line: "no hints. respect. \u{1FAE1}" },
     mathfast: { line: "calculator detected. bad." },
-    potato: { line: "the potato has chosen..." },
+    potato: { every: 5, line: "the potato has chosen..." },
     passbot: { line: "i don't want it. you keep it." },
     tournament: { line: "may the best fingers win." },
     hangmanlose: { line: "the man is fine, he was a stick figure after all." },

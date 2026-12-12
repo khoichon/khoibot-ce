@@ -753,13 +753,14 @@ function commandCooldownSeconds(name) {
 // True if the command should be ignored silently (bot off, on cooldown, or
 // over the !pfp cap). A "slow down" reply would just be another message.
 // Cooldowns are per person across all chats. Trusted users are exempt.
-function shouldIgnoreCommand({ text, trusted, senderJid }) {
+function shouldIgnoreCommand({ text, trusted, senderJid, animated = false }) {
     if (!antibanEnabled() || trusted) {
         return false;
     }
 
     const words = String(text).trim().split(/\s+/);
-    const name = words[0].toLowerCase();
+    const typed = words[0].toLowerCase();
+    const name = typed === "!sticker" && animated ? "!animsticker" : typed;
     if (!name.startsWith("!")) {
         return false;
     }
