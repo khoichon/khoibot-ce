@@ -225,6 +225,26 @@ async function getDefinition(word) {
     return definition.replace(new RegExp(`\\b${key}\\w*`, "gi"), "___").slice(0, 300);
 }
 
+const checked = new Map();
+const MAX_CHECKED = 2000;
+
+async function isRealWord(word) {
+    const key = String(word || "").toLowerCase();
+    if (checked.has(key)) {
+        return checked.get(key);
+    }
+
+    const result = await lookupWord(key);
+    if (result.real === null) {
+        return null;
+    }
+    checked.set(key, result.real);
+    if (checked.size > MAX_CHECKED) {
+        checked.delete(checked.keys().next().value);
+    }
+    return result.real;
+}
+
 // grabs a word, throws it back if it isnt in the dictionary or detoxify thinks it's toxic
 async function randomWord(difficulty = "2", length = 8) {
     for (let attempt = 1; attempt <= MAX_TRIES; attempt++) {
@@ -263,5 +283,6 @@ async function randomWord(difficulty = "2", length = 8) {
 
 module.exports = {
     randomWord,
-    getDefinition
+    getDefinition,
+    isRealWord
 };

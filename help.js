@@ -22,6 +22,7 @@ const CATEGORIES = [
         name: "games",
         level: "all",
         commands: [
+            { name: "casino", level: "all" },
             { name: "blackjack", level: "all" },
             { name: "slots", level: "all" },
             { name: "chess", level: "all" },
@@ -49,6 +50,7 @@ const CATEGORIES = [
         commands: [
             { name: "translate", level: "all" },
             { name: "tts", level: "all" },
+            { name: "ttssearch", level: "all" },
             { name: "ts", level: "all" },
             { name: "tscss", level: "all" },
             { name: "edit", level: "all" },
@@ -72,6 +74,8 @@ const CATEGORIES = [
             { name: "tomp3", level: "all" },
             { name: "plane", level: "all" },
             { name: "plot", level: "all" },
+            { name: "calc", level: "all" },
+            { name: "func", level: "all" },
             { name: "pfp", level: "all" },
             { name: "whoami", level: "all" },
             { name: "docs", level: "all" },
@@ -80,7 +84,6 @@ const CATEGORIES = [
             { name: "down", level: "all" },
             { name: "drunkify", level: "all" },
             { name: "sticker", level: "all" },
-            { name: "animsticker", level: "all" },
             { name: "image", level: "all" },
             { name: "pokemon", level: "all" },
             { name: "qr", level: "all" },
@@ -120,6 +123,7 @@ const CATEGORIES = [
         commands: [
             { name: "warn", level: "admin" },
             { name: "slowmode", level: "admin" },
+            { name: "deletelog", level: "admin" },
             { name: "modlog", level: "admin" },
             { name: "warnings", level: "admin" },
             { name: "unwarn", level: "admin" },
@@ -135,7 +139,6 @@ const CATEGORIES = [
             { name: "promote", level: "admin" },
             { name: "demote", level: "admin" },
             { name: "delete", level: "admin" },
-            { name: "tag", level: "admin" },
             { name: "mod", level: "admin" },
         ],
     },
@@ -164,25 +167,29 @@ const DETAILS = {
         about: "Summarises some text, a message you reply to, or the last few messages in the group.",
         usage: ["summarise <text>", "summarise <number>", "summarise (as a reply to a message)"],
     },
+    casino: {
+        about: "Points, ranks and gambling. Everyone has one balance across the whole bot. Game wins and a daily claim earn points, and your points decide your rank from Bronze up to Legend. A moderator turns points on with pointsenabled and gambling with gambleenabled.",
+        usage: ["casino", "casino rank [@user]", "casino top", "casino weekly", "casino daily", "casino gamble <amount>", "casino duel @user <amount>", "casino duel accept", "casino give @user <amount>", "casino givepts @user <amount>", "casino givepts <amount> (as a reply)", "casino loan [amount]", "casino repay <amount|all>", "casino invest", "casino invest price <ticker>", "casino invest buy <ticker> <points>", "casino invest sell <ticker> <points|all>", "casino save [points] [time]", "casino withdraw <number>"],
+    },
     blackjack: {
-        about: "A round of blackjack against the bot. Reply hit or stand. Needs casino games turned on in the group.",
-        usage: ["blackjack", "blackjack cancel"],
+        about: "A round of blackjack against the bot. Reply hit or stand. Needs casino games turned on in the group. With points turned on you can bet points.",
+        usage: ["blackjack", "blackjack <bet>", "blackjack hint", "blackjack cancel"],
     },
     slots: {
-        about: "Your normal slots game.",
-        usage: ["slots"],
+        about: "Your normal slots game. With points turned on you can bet points.",
+        usage: ["slots", "slots <bet>"],
     },
     chess: {
         about: "Chess against another person or the bot. Send moves as plain messages like e4 or Nf3.",
-        usage: ["chess", "chess join", "chess ai [easy|medium|hard]", "chess resign", "chess cancel"],
+        usage: ["chess", "chess join", "chess ai [easy|medium|hard]", "chess resign", "chess hint", "chess cancel"],
     },
     ttt: {
         about: "Tic-tac-toe against another person or the bot. Send a square from 1 to 9 to play.",
-        usage: ["ttt", "ttt join", "ttt ai", "ttt cancel"],
+        usage: ["ttt", "ttt join", "ttt ai", "ttt hint", "ttt cancel"],
     },
     connect4: {
         about: "Connect four in a row against another person or the bot. Send a column from 1 to 7 to drop a piece.",
-        usage: ["connect4", "connect4 join", "connect4 ai", "connect4 cancel"],
+        usage: ["connect4", "connect4 join", "connect4 ai", "connect4 hint", "connect4 cancel"],
     },
     rps: {
         about: "Rock paper scissors against the bot.",
@@ -194,11 +201,11 @@ const DETAILS = {
     },
     wordchain: {
         about: "Take turns saying a word that starts with the last letter of the one before.",
-        usage: ["wordchain", "wordchain cancel"],
+        usage: ["wordchain", "wordchain hint", "wordchain cancel"],
     },
     minesweeper: {
         about: "Clear the board without hitting a mine, or flag every mine correctly. Anyone can play. Send dig b3 to open a square and flag b3 to mark one.",
-        usage: ["minesweeper [easy|medium|hard]", "minesweeper cancel"],
+        usage: ["minesweeper [easy|medium|hard]", "minesweeper hint", "minesweeper cancel"],
     },
     crossword: {
         about: "A small crossword for the whole group. Answer by number, like 1 across word or 3d word.",
@@ -218,10 +225,10 @@ const DETAILS = {
     },
     math: {
         about: "An arithmetic and algebra game with a time limit, longer for the harder levels. Leave the level out and it picks one at random.",
-        usage: ["math [easy|medium|hard|impossible|asian]", "math cancel"],
+        usage: ["math [easy|medium|hard|impossible|asian]", "math hint", "math cancel"],
     },
     hotpotato: {
-        about: "Pass the potato on before the fuse runs out. Whoever is holding it when it blows up loses.",
+        about: "Pass the potato on before the fuse runs out. Whoever is holding it when it blows up loses. A moderator can switch it off for the group with !mod hotpotatoenabled false.",
         usage: ["hotpotato", "hotpotato cancel"],
     },
     pass: {
@@ -237,8 +244,12 @@ const DETAILS = {
         usage: ["translate <language> <text>", "translate <language> (as a reply to a message)"],
     },
     tts: {
-        about: "Reads text out loud as a voice note with Fish Audio. Pick an accent or language first if you want, otherwise it works out the language itself. Add -local at the end to use the voice on the bot's machine instead.",
-        usage: ["tts [accent or language] <text> [-local]", "tts ja <english text> (english said with a japanese accent, the english is turned into katakana first)", "tts ja <text> -asis (reads the text as it is with the local piper voice)", "tts (as a reply to a message)"],
+        about: "Reads text out loud as a voice note with Fish Audio. Pick an accent or language first if you want, otherwise it works out the language itself. Add -local at the end to use the voice on the bot's machine instead, or -nolocal to use Fish Audio when the default has been set to local.",
+        usage: ["tts [accent, language or voice id] <text> [-local|-nolocal]", "tts listaccents (shows every accent and voice number you can use)", "tts setdefault <local|nolocal> (trusted only, picks which voices are used when you give no flag)", "tts ja <english text> (english said with a japanese accent, the english is turned into katakana first)", "tts hi <english text> (english said with an indian accent, it is respelled in devanagari first. works the same for ko ch ru ar te ta ml kn gu mr)", "tts es <english text> -translate (the same for es fr de it pt nl id tr vi, these need -translate because they use the normal alphabet)", "tts hi <text> -asis (reads the text as it is with the local piper voice)", "tts (as a reply to a message)"],
+    },
+    ttssearch: {
+        about: "Searches Fish Audio for voices. Reply with a number to get the voice id, then use it with !tts.",
+        usage: ["ttssearch <query>", "tts <voice id> <text>"]
     },
     ts: {
         about: "Draws text on a sticker. Run it on its own to see the fonts and options.",
@@ -293,12 +304,8 @@ const DETAILS = {
         usage: ["wiki <query>"],
     },
     sticker: {
-        about: "Turns an image into a sticker.",
-        usage: ["sticker"],
-    },
-    animsticker: {
-        about: "Turns a video or gif into an animated sticker.",
-        usage: ["animsticker", "animsticker add", "animsticker done"],
+        about: "Turns an image into a sticker, or a video or gif into an animated one. Add 2 to 8 images with sticker add and finish with sticker done for a slideshow.",
+        usage: ["sticker", "sticker add", "sticker done", "sticker cancel"],
     },
     weather: {
         about: "Shows the weather for a place. Add forecast 7 for the next 7 days, or forecast 24 for the next 24 hours.",
@@ -307,6 +314,14 @@ const DETAILS = {
     plot: {
         about: "Plots a maths expression and sends the graph.",
         usage: ["plot <expression>"],
+    },
+    calc: {
+        about: "Works out a maths expression, one per line. It understands π, √, ×, ÷, ^, ! and %, and functions like sqrt, sin, cos and log.",
+        usage: ["calc <expression>"],
+    },
+    func: {
+        about: "Defines functions and works them out with exact whole numbers, so recursion like fibonacci works, and ack(m, n) gives the Ackermann function straight away. Put the definitions first and what to work out last, split with ;. It gives up if the answer needs too many steps or gets too big.",
+        usage: ["func <definitions>; <expression>"],
     },
     whoami: {
         about: "Shows your phone number, your LID and the group ID.",
@@ -445,7 +460,7 @@ const DETAILS = {
         usage: ["flight <flight number>"],
     },
     song: {
-        about: "Sends a song as an mp3 (30 minutes and 50 MB max). Give it some words and it lists 5 youtube matches, then just reply with a number from 1 to 5 (no command) or cancel, or give it a youtube, instagram or tiktok link. A mod can turn it off with !mod downloadmedia.",
+        about: "Sends a song as an mp3 (30 minutes and 50 MB max). Give it some words and it lists 5 youtube matches, then just reply with a number from 1 to 5 (no command) or cancel, or give it a youtube, instagram or tiktok link. A mod can turn it off with !mod downloadsenabled.",
         usage: ["song <youtube, instagram or tiktok link, or search>"],
     },
     warn: {
@@ -545,7 +560,7 @@ const DETAILS = {
         usage: ["ytinfo <youtube link>"],
     },
     video: {
-        about: "Sends a youtube, instagram or tiktok video as an mp4 (10 minutes and 40 MB max, and youtube videos are 480p at most). Give it a link, or some words and it lists 5 matches, then just reply with a number from 1 to 5 (no command) or cancel. A mod can turn it off with !mod downloadmedia.",
+        about: "Sends a youtube, instagram or tiktok video as an mp4 (10 minutes and 40 MB max, and youtube videos are 480p at most). Give it a link, or some words and it lists 5 matches, then just reply with a number from 1 to 5 (no command) or cancel. A mod can turn it off with !mod downloadsenabled.",
         usage: ["video <youtube, instagram or tiktok link, or search>"],
     },
     toimage: {
@@ -564,13 +579,17 @@ const DETAILS = {
         about: "Makes people wait a bit between messages in this group.",
         usage: ["slowmode <seconds>", "slowmode off", "slowmode"],
     },
+    deletelog: {
+        about: "Shows the last messages people deleted or edited in this group, with the original text. It only remembers what happened since the bot last started.",
+        usage: ["deletelog", "deletelog <1-25>"],
+    },
     hangman: {
         about: "Guess the word one letter at a time. Six wrong guesses and you lose.",
-        usage: ["hangman", "hangman cancel"],
+        usage: ["hangman", "hangman hint", "hangman cancel"],
     },
     trivia: {
         about: "A multiple choice question. Answer with A to D, a wrong answer puts you out.",
-        usage: ["trivia"],
+        usage: ["trivia", "trivia hint"],
     },
 };
 
@@ -675,4 +694,47 @@ function buildHelp(argument, who, prefix = "!") {
     return `*${category.name}*\n\n${names.join("\n")}`;
 }
 
-module.exports = { buildHelp, CATEGORIES, DETAILS };
+const MOD_SETTINGS = [
+    "test - Check whether the bot is a group admin",
+    "antibadword <true|false>",
+    "antibadwordnosay <true|false>",
+    "antibadwordreport <true|false>",
+    "badwordlog <silent|info|debug>",
+    "badwordthreshold <0.5-0.99|default> (trusted only)",
+    "welcomeenabled <true|false>",
+    "welcomemsg <string>",
+    "gamesenabled <true|false>",
+    "communitywide <true|false>",
+    "local [setting] [off]",
+    "casinoenabled <true|false>",
+    "pointsenabled <true|false>",
+    "gambleenabled <true|false>",
+    "hotpotatoenabled <true|false>",
+    "downloadsenabled <true|false>",
+    "trustedonly <true|false>",
+    "aienabled <true|false>",
+    "antispam <true|false>",
+    "spamaction <delete|warn|shush> [duration]",
+    "spammessages <2-50|default>",
+    "spamseconds <2-120|default>",
+    "spamcounts <all|messages|stickers|media>",
+    "raidmode <on|off>",
+    "disablelinking <true|false>",
+    "disablelinkingnosay <true|false>",
+    "linkblocklist <add|remove|clear> <domain>",
+    "linkwhitelist <add|remove|clear> <domain>",
+    "linkexempt <true|false>",
+    "warnenabled <true|false>",
+    "warntrusted <true|false>",
+    "warnlimit <1-20>",
+    "warnaction <kick|ban|shush|notify [duration]>",
+    "warnexpiry <0-365>",
+    "warncurses <0-50>",
+    "warncursestime <1-60>",
+    "edgypresetenabled <true|false>",
+    "gametimer <10-3600 seconds|off>",
+    "helpmenuenabled <true|false>",
+    "menudeletetime <0|15-60>",
+];
+
+module.exports = { buildHelp, CATEGORIES, DETAILS, MOD_SETTINGS };

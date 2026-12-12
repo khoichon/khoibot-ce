@@ -192,7 +192,7 @@ async function videoToWebp(input, { ffmpeg = "ffmpeg" } = {}) {
 
             const buffer = await fs.promises.readFile(target);
             if (buffer.length <= MAX_BYTES) {
-                return { buffer, reduced: attempt > 0 };
+                return { buffer, reduced: attempt > 0, seconds };
             }
         }
         throw new Error("The sticker is too large even at the lowest settings.");
@@ -258,6 +258,48 @@ async function exclusive(task) {
 }
 
 
+function oggOpusSeconds(buffer) {
+    const head = buffer.indexOf("OpusHead");
+    const preSkip = head === -1 ? 0 : buffer.readUInt16LE(head + 10);
+    let last = -1;
+    for (let at = buffer.indexOf("OggS"); at !== -1; at = buffer.indexOf("OggS", at + 4)) {
+        last = at;
+    }
+    if (last === -1 || last + 14 > buffer.length) {
+        return null;
+    }
+    const length = (Number(buffer.readBigUInt64LE(last + 6)) - preSkip) / 48000;
+    return length > 0 ? length : null;
+}
+
+async function videoToOpus(input, seconds, { ffmpeg = "ffmpeg" } = {}) {
+    const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "soundsticker-"));
+    const source = path.join(dir, "input");
+    const target = path.join(dir, "output.ogg");
+
+    try {
+        await fs.promises.writeFile(source, input);
+        const args = ["-y", "-v", "error", "-protocol_whitelist", "file", "-i", source, "-t", String(seconds), "-vn", "-map", "0:a:0",
+            "-ac", "1", "-c:a", "libopus", "-b:a", "32k", "-f", "ogg", target];
+        try {
+            await run(ffmpeg, args, FFMPEG_TIMEOUT_MS);
+        } catch (error) {
+            if (error.code === "ENOENT") {
+                error.code = "NO_FFMPEG";
+                throw error;
+            }
+            return null;
+        }
+        const buffer = await fs.promises.readFile(target);
+        if (!buffer.length) {
+            return null;
+        }
+        return { buffer, seconds: Math.max(1, Math.round(oggOpusSeconds(buffer) ?? seconds)) };
+    } finally {
+        await fs.promises.rm(dir, { recursive: true, force: true });
+    }
+}
+
 module.exports = {
     STYLES,
     FRAME_DELAY_MS,
@@ -269,6 +311,8 @@ module.exports = {
     framesToWebp,
     slideshowToWebp,
     videoToWebp,
+    videoToOpus,
+    oggOpusSeconds,
     gifToMp4,
     exclusive
 };

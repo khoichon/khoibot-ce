@@ -24,6 +24,7 @@ const { getText, reply, replyTemporary, rememberKey } = require("./utils.js");
 
 const aitools = require("./aitools.js");
 const chatlog = require("./chatlog.js");
+const editdecrypt = require("./editdecrypt.js");
 const aiactions = require("./aiactions.js");
 const { closeStore } = require("./storage");
 const helpmenuegg = require("./helpmenuegg.js");
@@ -44,21 +45,133 @@ const {
 
     getGroupSettings,
     getGroupSetting,
-    setGroupSetting
+    setGroupSetting,
+    getEffectiveSettings,
+    communityOf,
+    setCommunity,
+    setLocalSetting,
+    isLocalOnly
 } = require("./config.js");
 
 const games = require("./games.js");
 const autoDeploy = require("./autodeploy.js");
 const extras = require("./extras.js");
 const web = require("./web.js");
+const ttssearch = require("./ttssearch.js");
+const casino = require("./casino.js");
 const tools = require("./tools.js");
 const slowmode = require("./slowmode.js");
+const deletelog = require("./deletelog.js");
+const func = require("./func.js");
 const antiban = require("./antiban.js");
 const help = require("./help.js");
 const logging = require("./logging.js");
 const { log } = logging;
 
 const { isToxic } = require("./moderation.js");
+
+const ENV_BADWORD_THRESHOLD = Number(process.env.BADWORD_THRESHOLD);
+const MOD_RENAMES = {
+    toggleai: "aienabled",
+    warntoggle: "warnenabled",
+    downloadmedia: "downloadsenabled",
+    welcomemsgenabled: "welcomeenabled",
+    edgypreset: "edgypresetenabled",
+    drunkmode: "drunkmodeenabled",
+    helpmenutoggle: "helpmenuenabled",
+    forcehelpmenutoggle: "forcehelpmenuenabled"
+};
+
+const MOD_TOGGLES = new Set([
+    "antibadword", "antibadwordnosay", "antibadwordreport", "welcomeenabled", "gamesenabled", "casinoenabled", "pointsenabled", "gambleenabled",
+    "hotpotatoenabled", "downloadsenabled", "trustedonly", "helpmenuenabled", "aienabled", "antispam",
+    "disablelinking", "disablelinkingnosay", "linkexempt", "warnenabled", "warntrusted", "edgypresetenabled",
+    "drunkmodeenabled", "communitywide"
+]);
+
+const MOD_KEYS = {
+    antibadword: ["antibadword"],
+    antibadwordnosay: ["antibadwordnosay"],
+    antibadwordreport: ["antibadwordreport"],
+    badwordlog: ["badwordlog"],
+    badwordthreshold: ["badwordthreshold"],
+    welcomeenabled: ["welcomeMsgEnabled"],
+    welcomemsg: ["welcomeMsg"],
+    gamesenabled: ["gamesenabled"],
+    casinoenabled: ["casinoenabled"],
+    pointsenabled: ["pointsenabled"],
+    gambleenabled: ["gambleenabled"],
+    hotpotatoenabled: ["hotpotatoenabled"],
+    downloadsenabled: ["downloadmedia"],
+    trustedonly: ["trustedonly"],
+    aienabled: ["toggleai"],
+    antispam: ["antispam"],
+    spamaction: ["spamaction", "spamduration"],
+    spammessages: ["spammessages"],
+    spamseconds: ["spamseconds"],
+    spamcounts: ["spamcounts"],
+    raidmode: ["raidmode"],
+    disablelinking: ["disablelinking"],
+    disablelinkingnosay: ["disablelinkingnosay"],
+    linkblocklist: ["linkblocklist"],
+    linkwhitelist: ["linkwhitelist"],
+    linkexempt: ["linkexempt"],
+    warnenabled: ["warntoggle"],
+    warntrusted: ["warntrusted"],
+    warnlimit: ["warnlimit"],
+    warnaction: ["warnaction", "warnbanduration"],
+    warnexpiry: ["warnexpiry"],
+    warncurses: ["warncurses"],
+    warncursestime: ["warncursestime"],
+    edgypresetenabled: ["edgypreset"],
+    drunkmodeenabled: ["drunkmode"],
+    gametimer: ["gametimer"],
+    helpmenuenabled: ["enablehelpmenu"],
+    menudeletetime: ["menudeletetime"]
+};
+
+function modNameOf(key) {
+    return Object.keys(MOD_KEYS).find(name => MOD_KEYS[name].includes(key)) || key;
+}
+
+const COMMUNITY_CHECK_MS = 10 * 60 * 1000;
+const communityChecked = new Map();
+
+function learnCommunity(sock, chatId) {
+    const now = Date.now();
+    if (now - (communityChecked.get(chatId) || 0) < COMMUNITY_CHECK_MS) {
+        return;
+    }
+    communityChecked.set(chatId, now);
+    sock.groupMetadata(chatId).then(metadata => {
+        if (!metadata || !Array.isArray(metadata.participants)) {
+            return;
+        }
+        if (setCommunity(chatId, metadata.linkedParent || null)) {
+            log.info("mod", `${chatId} is now ${metadata.linkedParent ? `linked to the community ${metadata.linkedParent}` : "not in a community"}`);
+        }
+    }).catch(error => {
+        log.warn("mod", "Could not check which community a group is in:", error.message);
+    });
+}
+
+const TOGGLE_WORDS = {
+    true: "true", on: "true", yes: "true", enable: "true", enabled: "true", 1: "true",
+    false: "false", off: "false", no: "false", disable: "false", disabled: "false", 0: "false"
+};
+
+function modSetting(raw) {
+    const lowered = String(raw || "").toLowerCase();
+    return MOD_RENAMES[lowered] || lowered;
+}
+
+const DEFAULT_BADWORD_THRESHOLD =
+    ENV_BADWORD_THRESHOLD >= 0.5 && ENV_BADWORD_THRESHOLD <= 0.99 ? ENV_BADWORD_THRESHOLD : 0.9;
+
+function badwordThreshold(chatId) {
+    const saved = getGroupSetting(chatId, "badwordthreshold");
+    return typeof saved === "number" ? saved : DEFAULT_BADWORD_THRESHOLD;
+}
 const mediamod = require("./mediamod.js");
 const linkblock = require("./linkblock.js");
 
@@ -88,7 +201,7 @@ const commandPrefix = devMode ? "t!" : "!";
 const KNOWN_COMMANDS = new Set([
     "archive", "delete", "dns", "expand", "flight", "gif", "github", "hn", "image", "ip", "isup", "news", "pinghost", "pokemon", "qr", "read", "reddit", "redirects", "screenshot", "song", "tldr", "youtube",
     "video", "ytinfo", "tscss", "hangman", "slowmode", "togif", "toimage", "tomp3", "trivia",
-    "ai", "anagram", "animsticker", "antiban", "automute", "autounmute", "ban", "blackjack", "blacklist", "bot", "cat", "chess", "coin", "compliment", "connect4", "credits", "crossword", "decrypt", "define", "docs", "dog", "down", "drunkify", "edit", "execute", "fact", "help", "hotpotato", "joke", "math", "meme", "menu", "messagecooldown", "messagedelay", "minesweeper", "mod", "modlog", "mute", "shush", "numguess", "pass", "pfp", "plane", "plot", "quote", "roast", "roll", "rps", "scp", "ship", "slots", "special", "sticker", "summarise", "tag", "tournament", "translate", "tts", "ts", "ttt", "unban", "unmute", "unshush", "unwarn", "up", "warn", "weather", "websearch", "whoami", "wiki", "wordchain", "wordle", "warnings",
+    "ai", "anagram", "animsticker", "antiban", "casino", "automute", "autounmute", "ban", "blackjack", "blacklist", "bot", "cat", "chess", "calc", "coin", "compliment", "connect4", "credits", "crossword", "decrypt", "define", "deletelog", "docs", "dog", "down", "drunkify", "edit", "execute", "fact", "func", "help", "hotpotato", "joke", "math", "meme", "menu", "messagecooldown", "messagedelay", "minesweeper", "mod", "modlog", "mute", "shush", "numguess", "pass", "pfp", "plane", "plot", "quote", "roast", "roll", "rps", "scp", "ship", "slots", "special", "sticker", "summarise", "tournament", "translate", "tts", "ttssearch", "ts", "ttt", "unban", "unmute", "unshush", "unwarn", "up", "warn", "weather", "websearch", "whoami", "wiki", "wordchain", "wordle", "warnings",
     "promote", "demote", "blame", "hello", "rm", "sudo", "thank", "thanks"
 ]);
 
@@ -263,7 +376,17 @@ const startSock = async () => {
     const groupMetadataCache = new Map();
 
     const latest = await fetchLatestWaWebVersion({ signal: AbortSignal.timeout(10000) });
+    let baileysLogger;
+    if (process.env.BAILEYS_LOG_LEVEL) {
+        try {
+            baileysLogger = require("pino")({ level: process.env.BAILEYS_LOG_LEVEL });
+        } catch (error) {
+            log.warn("conn", "Could not set up the Baileys logger:", error);
+        }
+    }
+
     const sock = makeWASocket({
+        ...(baileysLogger ? { logger: baileysLogger } : {}),
         auth: state,
         ...(latest.isLatest ? { version: latest.version } : {}),
         cachedGroupMetadata: async (jid) => {
@@ -807,6 +930,86 @@ const startSock = async () => {
     // Messages
     // ========================================================
 
+    const seenEdits = new Set();
+
+    async function moderateEdit(rawKey, editedMessage, pushName) {
+        try {
+            const chatId = rawKey?.remoteJid;
+            const text = getText(editedMessage);
+            if (!chatId || !text || !rawKey.id) {
+                return;
+            }
+            const part = id => String(id || "").split("@")[0].split(":")[0];
+            const mine = [sock.user?.id, sock.user?.lid].filter(Boolean).map(part);
+            if (mine.includes(part(rawKey.participant)) || (!chatId.endsWith("@g.us") && mine.includes(part(chatId)))) {
+                return;
+            }
+            const key = { ...rawKey, fromMe: false };
+            const marker = `${chatId}|${key.id}|${text}`;
+            if (seenEdits.has(marker)) {
+                return;
+            }
+            seenEdits.add(marker);
+            deletelog.recordEdit(chatId, key.id, text, pushName);
+            if (seenEdits.size > 200) {
+                seenEdits.delete(seenEdits.values().next().value);
+            }
+            if (logging.showChat() || /^\s*t?!/.test(text)) {
+                const shown = `(edited) ${text}`;
+                const editedMsg = { key, pushName, message: editedMessage };
+                if (logging.betterLoggingEnabled()) {
+                    console.log(logging.formatMessage({ msg: editedMsg, text: shown, edited: true }));
+                } else {
+                    console.log(`[${chatId}] [${key.participant || chatId}] ${shown}`);
+                }
+            }
+            if (!chatId.endsWith("@g.us")) {
+                return;
+            }
+            const noSay = getGroupSetting(chatId, "antibadwordnosay");
+            if (!isGroupEnabled(chatId) || isKnownCommand(text) || (!getGroupSetting(chatId, "antibadword") && !noSay)) {
+                return;
+            }
+            const result = await isToxic(text, badwordThreshold(chatId), { scaleShort: true });
+            if (!result.toxic) {
+                return;
+            }
+            log.info("mod", `Detected toxic edit (${result.score})`);
+            const botIsAdmin = await isBotAdmin(chatId);
+            const original = { remoteJid: chatId, id: key.id, fromMe: false, participant: key.participant };
+            if (!noSay) {
+                const mode = getGroupSetting(chatId, "badwordlog");
+                const score = mode === "silent" ? "" : `\nToxicity score: ${result.score}`;
+                await sock.sendMessage(chatId, { text: `${botIsAdmin ? "This edited message was deleted. " : ""}Please be nice.${score}` }, { quoted: { key: original, message: editedMessage } });
+            }
+            if (botIsAdmin) {
+                await sock.sendMessage(chatId, { delete: original });
+                if (extras.extraCommandsEnabled() && key.participant) {
+                    try {
+                        await extras.curseDeleted(sock, { key: original, message: editedMessage }, { chatId, senderJid: key.participant });
+                    } catch (error) {
+                        log.error("mod", "Could not give the curse warning:", error);
+                    }
+                }
+            }
+        } catch (error) {
+            log.error("mod", "Could not check an edited message:", error);
+        }
+    }
+
+    sock.ev.on("messages.update", updates => {
+        for (const { key, update } of updates || []) {
+            if (deletelog.isRevokeUpdate(update) && key?.id && key.remoteJid && !key.fromMe) {
+                deletelog.recordDelete(key.remoteJid, key.id, key.participant || key.participantAlt, null);
+            }
+            const m = update?.message;
+            const edited = m?.editedMessage?.message || m?.protocolMessage?.editedMessage;
+            if (edited) {
+                moderateEdit(key, edited);
+            }
+        }
+    });
+
     sock.ev.on(
         "messages.upsert",
         async ({ messages }) => {
@@ -817,7 +1020,44 @@ const startSock = async () => {
                     continue;
                 }
 
+                if (msg.key.remoteJid === "status@broadcast") {
+                    continue;
+                }
+
+                editdecrypt.remember(msg);
+
+                if (msg.message.secretEncryptedMessage && !msg.key.fromMe) {
+                    const opened = editdecrypt.decryptEdit(msg);
+                    if (opened.plain) {
+                        const content = editdecrypt.editedContent(opened.plain);
+                        if (content) {
+                            moderateEdit({ remoteJid: msg.key.remoteJid, id: opened.target.id, participant: opened.target.participant || msg.key.participant, participantAlt: msg.key.participantAlt }, content, msg.pushName);
+                        }
+                    } else {
+                        log.info("edit", `could not open an encrypted edit: ${opened.error} ${(opened.senders || []).join(" ")}`);
+                    }
+                    continue;
+                }
+
                 if (msg.key.fromMe) {
+                    continue;
+                }
+
+                let inner = msg.message;
+                for (let i = 0; i < 4; i++) {
+                    const next = inner.editedMessage?.message || inner.ephemeralMessage?.message || inner.viewOnceMessage?.message || inner.documentWithCaptionMessage?.message;
+                    if (!next) {
+                        break;
+                    }
+                    inner = next;
+                }
+                const editProtocol = inner.protocolMessage;
+                if (editProtocol && !editProtocol.editedMessage && Number(editProtocol.type) === 0 && editProtocol.key?.id) {
+                    deletelog.recordDelete(msg.key.remoteJid, editProtocol.key.id, msg.key.participant || msg.key.participantAlt, msg.pushName);
+                    continue;
+                }
+                if (editProtocol?.editedMessage && editProtocol.key?.id) {
+                    moderateEdit({ ...editProtocol.key, remoteJid: editProtocol.key.remoteJid || msg.key.remoteJid, participant: editProtocol.key.participant || msg.key.participant, participantAlt: editProtocol.key.participantAlt || msg.key.participantAlt, fromMe: false }, editProtocol.editedMessage, msg.pushName);
                     continue;
                 }
 
@@ -917,7 +1157,22 @@ const startSock = async () => {
             logging.rememberName(msg);
             const mediaTag = logging.mediaLabel(msg.message);
 
+            if (msg.key.remoteJid.endsWith("@g.us")) {
+                deletelog.remember(msg, [mediaTag, receivedText].filter(Boolean).join(" "));
+            }
+
             if (!receivedText) {
+                const mediaGroup = msg.key.remoteJid;
+                if (
+                    mediaGroup.endsWith("@g.us") &&
+                    (getGroupSetting(mediaGroup, "antispam") || getGroupSetting(mediaGroup, "raidmode")) &&
+                    isGroupEnabled(mediaGroup)
+                ) {
+                    const mediaStaff = [msg.key.participant, msg.key.participantAlt, msg.key.remoteJidAlt, mediaGroup].some(id => isTrusted(id)) || await isGroupAdmin(sock, msg);
+                    if (!mediaStaff && await extras.spamCheck(sock, msg, { chatId: mediaGroup, senderJid: msg.key.participant || msg.key.participantAlt || mediaGroup, trusted: false, groupAdmin: false })) {
+                        continue;
+                    }
+                }
                 if (mediaTag && logging.showChat()) {
                     console.log(
                         logging.betterLoggingEnabled()
@@ -975,6 +1230,10 @@ const startSock = async () => {
 
                     const isGroup =
                         chatId?.endsWith("@g.us");
+
+                    if (isGroup) {
+                        learnCommunity(sock, chatId);
+                    }
 
 
                     // ====================================================
@@ -1039,19 +1298,6 @@ const startSock = async () => {
                         continue;
                     }
 
-                    if (!banned && await games.handleAnswer(sock, msg, { chatId, senderJid, text })) {
-                        continue;
-                    }
-
-                    if (!banned && !(isGroup && getGroupSetting(chatId, "trustedonly") && !trusted && !groupAdmin)) {
-                        helpmenuegg.listen(sock, msg, { chatId, senderJid, text });
-                    }
-
-                    if (!banned && await web.handlePick(sock, msg, { chatId, senderJid, text, isGroup, trusted, groupAdmin, commandPrefix })) {
-                        continue;
-                    }
-
-
                     // ====================================================
                     // Anti-badword (ignores commands)
                     // ====================================================
@@ -1083,7 +1329,7 @@ const startSock = async () => {
                         try {
 
                             const result =
-                                await isToxic(text,0.9);
+                                await isToxic(text, badwordThreshold(chatId), { scaleShort: true });
 
 
                             if (result.toxic) {
@@ -1187,6 +1433,20 @@ Toxicity score: ${result.score}`
                         }
                     }
 
+                    if (!banned && await games.handleAnswer(sock, msg, { chatId, senderJid, text })) {
+                        continue;
+                    }
+
+                    if (!banned && !(isGroup && getGroupSetting(chatId, "trustedonly") && !trusted && !groupAdmin)) {
+                        helpmenuegg.listen(sock, msg, { chatId, senderJid, text });
+                    }
+
+                    if (!banned && await web.handlePick(sock, msg, { chatId, senderJid, text, isGroup, trusted, groupAdmin, commandPrefix })) {
+                        continue;
+                    }
+                    if (!banned && await ttssearch.handlePick(sock, msg, { chatId, senderJid, text, commandPrefix })) {
+                        continue;
+                    }
                     // ====================================================
                     // Link blocker
                     //
@@ -1250,11 +1510,17 @@ Toxicity score: ${result.score}`
                     }
 
 
+                    if (isGroup && await extras.spamCheck(sock, msg, { chatId, senderJid, trusted, groupAdmin })) {
+                        continue;
+                    }
+
                     if (isGroup && slowmode.tooFast({ chatId, senderJid, trusted, groupAdmin })) {
                         // no admin rights means no deleting, so the message is just ignored
-                        if (await isBotAdmin(chatId)) {
+                        const botIsAdmin = await isBotAdmin(chatId);
+                        if (botIsAdmin) {
                             await sock.sendMessage(msg.key.remoteJid, { delete: msg.key });
                         }
+                        log.info("mod", `Slowmode: ${botIsAdmin ? "deleted" : "not deleted (bot is not an admin)"} a message from ${msg.pushName || senderJid}`);
                         continue;
                     }
 
@@ -1282,7 +1548,7 @@ Toxicity score: ${result.score}`
                     // Commands
                     // ====================================================
 
-                    if (antiban.shouldIgnoreCommand({ text, trusted, senderJid, chatId })) {
+                    if (antiban.shouldIgnoreCommand({ text, trusted, senderJid, chatId, animated: /^!sticker(\s|$)/i.test(text) && extras.wantsAnimatedSticker(msg, text) })) {
                         continue;
                     }
 
@@ -1294,7 +1560,7 @@ Toxicity score: ${result.score}`
                         continue;
                     }
 
-                    if (await games.handleCommand(sock, msg, { chatId, senderJid, text, isGroup, trusted, commandPrefix })) {
+                    if (await games.handleCommand(sock, msg, { chatId, senderJid, text, isGroup, trusted, groupAdmin, commandPrefix })) {
                         continue;
                     }
 
@@ -1307,6 +1573,14 @@ Toxicity score: ${result.score}`
                     }
 
                     if (await slowmode.handleCommand(sock, msg, { chatId, senderJid, text, isGroup, trusted, groupAdmin, commandPrefix })) {
+                        continue;
+                    }
+
+                    if (await deletelog.handleCommand(sock, msg, { chatId, text, isGroup, trusted, groupAdmin, commandPrefix })) {
+                        continue;
+                    }
+
+                    if (await func.handleCommand(sock, msg, { text })) {
                         continue;
                     }
 
@@ -1391,7 +1665,7 @@ Toxicity score: ${result.score}`
                     // !ai
                     // ----------------------------------------------------
                     if (text === "!ai" || text.startsWith("!ai ")) {
-                        // this chat turned the ai off with !mod toggleai
+                        // this chat turned the ai off with !mod aienabled
                         if (!getGroupSetting(chatId, "toggleai")) {
                             await reply(sock, msg, "The AI commands are switched off in this chat.");
                             continue;
@@ -1432,6 +1706,11 @@ Toxicity score: ${result.score}`
                                 await reply(sock, msg, "Tell me what to say, like !ai how are you -voice es");
                                 continue;
                             }
+                            const refused = isGroup && aitools.aiCanControl(msg) ? aiactions.refusal(aiPrompt, { trusted, groupAdmin }) : null;
+                            if (refused) {
+                                await reply(sock, msg, refused);
+                                continue;
+                            }
                             // show "typing..." while the model thinks. whatsapp drops it after a few seconds
                             // so we keep poking it until the answer is ready.
                             const sendPresence = (state) => Promise.resolve().then(() => sock.sendPresenceUpdate(state, msg.key.remoteJid)).catch(() => {});
@@ -1461,8 +1740,8 @@ Toxicity score: ${result.score}`
                                         who: botDigits.includes(idDigits(quoted.participant)) ? "you (the bot)" : `@${idDigits(quoted.participant)}`,
                                         text: String(repliedText).slice(0, 500)
                                     } : null,
-                                    catalog: isGroup && !msg.fromAi && aitools.aiControlEnabled() ? aiactions.catalog({ trusted, groupAdmin }) : "",
-                                    tool: isGroup && !msg.fromAi && aitools.aiControlEnabled() ? aiactions.toolFor({ trusted, groupAdmin }) : null
+                                    catalog: isGroup && aitools.aiCanControl(msg) ? aiactions.catalog({ trusted, groupAdmin }) : "",
+                                    tool: isGroup && aitools.aiCanControl(msg) ? aiactions.toolFor({ trusted, groupAdmin }) : null
                                 } : undefined;
                                 answer = await aitools.handleAi(chatId, aiPrompt, aiContext, ownPicture);
                             } finally {
@@ -1480,7 +1759,7 @@ Toxicity score: ${result.score}`
                                 }
                             }
                             answer = planned.text;
-                            const aiCommands = isGroup && !msg.fromAi && aitools.aiControlEnabled() ? planned.commands : [];
+                            const aiCommands = isGroup && aitools.aiCanControl(msg) && aiactions.mayRun(aiPrompt) ? planned.commands : [];
                             const runAiCommands = () => (aiCommands.length
                                 ? aiactions.plan(sock, msg, aiCommands, { trusted, groupAdmin, prefix: commandPrefix, known: aiRecentLong ? aiRecentLong.ids : [] })
                                 : null);
@@ -1529,7 +1808,7 @@ Toxicity score: ${result.score}`
                         text.startsWith("!help ") ||
                         text.startsWith("!menu ")
                     ) {
-                        // with the menu turned on (!mod helpmenutoggle) show it, otherwise !help keeps doing the old tetx
+                        // with the menu turned on (!mod helpmenuenabled) show it, otherwise !help keeps doing the old tetx
                         if (getGroupSetting(chatId, "enablehelpmenu")) {
                             await reply(sock, msg, help.buildHelp(text.split(/\s+/)[1], { trusted, groupAdmin }, commandPrefix));
                         } else if (text === "!help") {
@@ -1604,7 +1883,7 @@ Toxicity score: ${result.score}`
                         await reply(
                             sock,
                             msg,
-                            "Minesweeper and Connect 4 credit goes to ASHBot, the !youtube credit goes to RuBot, the !ship credit goes to RuBot and wx bot, and picking songs and videos by number, the voice notes for !tts and using Fish Audio credit goes to wx bot."
+                            "Minesweeper and Connect 4 credit goes to ASHBot, the !youtube credit goes to RuBot, the !ship credit goes to RuBot and wx bot, and picking songs and videos by number, !ttssearch, the voice notes for !tts and using Fish Audio credit goes to wx bot."
                         );
                     }
 
@@ -1925,7 +2204,7 @@ Toxicity score: ${result.score}`
                             await reply(
                                 sock,
                                 msg,
-                                "Something went wrong while fetching the weather. Please try again later."
+                                error?.userMessage || "Something went wrong while fetching the weather. Please try again later."
                             );
                         }
                     }
@@ -2468,27 +2747,43 @@ Toxicity score: ${result.score}`
                                 [
                                     "Mod configuration",
                                     "",
+                                    "Community",
+                                    `  communitywide: ${getGroupSetting(chatId, "communitywide")}  (true|false)${getGroupSettings(chatId).community ? "" : ", not in a community"}`,
+                                    `  local: ${getGroupSettings(chatId).localsettings.map(modNameOf).join(", ") || "none"}  (!mod local <setting> [off])`,
+                                    "",
                                     "AntiBadWord",
                                     `  antibadword: ${antibadword}  (true|false)`,
                                     `  antibadwordnosay: ${getGroupSetting(chatId, "antibadwordnosay")}  (true|false)`,
                                     `  antibadwordreport: ${getGroupSetting(chatId, "antibadwordreport")}  (true|false)`,
+                                    `  badwordthreshold: ${badwordThreshold(chatId)}  (0.5-0.99, or default)`,
                                     `  badwordlog: ${badwordlog}  (silent|info|debug)`,
                                     "",
                                     "Welcome",
-                                    `  welcomeMsgEnabled: ${getGroupSetting(chatId, "welcomeMsgEnabled")}  (true|false)`,
-                                    `  welcomeMsg: ${shortWelcome}  (string)`,
+                                    `  welcomeenabled: ${getGroupSetting(chatId, "welcomeMsgEnabled")}  (true|false)`,
+                                    `  welcomemsg: ${shortWelcome}  (string)`,
                                     "",
                                     "Games",
                                     `  gamesenabled: ${getGroupSetting(chatId, "gamesenabled")}  (true|false)`,
                                     `  casinoenabled: ${getGroupSetting(chatId, "casinoenabled")}  (true|false)`,
-                                    `  downloadmedia: ${getGroupSetting(chatId, "downloadmedia")}  (true|false)`,
+                                    `  pointsenabled: ${getGroupSetting(chatId, "pointsenabled")}  (true|false)`,
+                                    `  gambleenabled: ${getGroupSetting(chatId, "gambleenabled")}  (true|false)`,
+                                    `  hotpotatoenabled: ${getGroupSetting(chatId, "hotpotatoenabled")}  (true|false)`,
+                                    `  downloadsenabled: ${getGroupSetting(chatId, "downloadmedia")}  (true|false)`,
                                     "",
                                     "AI",
-                                    `  toggleai: ${getGroupSetting(chatId, "toggleai")}  (true|false)`,
-                                    `  drunkmode: ${getGroupSetting(chatId, "drunkmode")}  (true|false)`,
+                                    `  aienabled: ${getGroupSetting(chatId, "toggleai")}  (true|false)`,
+                                    `  drunkmodeenabled: ${getGroupSetting(chatId, "drunkmode")}  (true|false)`,
                                     "",
                                     "Access",
                                     `  trustedonly: ${getGroupSetting(chatId, "trustedonly")}  (true|false)`,
+                                    `  raidmode: ${getGroupSetting(chatId, "raidmode") ? "on" : "off"}  (on|off, slowmode, link blocking, strict antispam and trustedonly together)`,
+                                    "",
+                                    "Spam",
+                                    `  antispam: ${getGroupSetting(chatId, "antispam")}  (true|false)`,
+                                    `  spamaction: ${getGroupSetting(chatId, "spamaction")}  (delete|warn|shush [duration])`,
+                                    `  spammessages: ${extras.spamSettings(chatId).count}  (2-50, or default)`,
+                                    `  spamseconds: ${extras.spamSettings(chatId).seconds}  (2-120, or default)`,
+                                    `  spamcounts: ${getGroupSetting(chatId, "spamcounts").join(", ")}  (all, or messages stickers media)`,
                                     "",
                                     "Links",
                                     `  disablelinking: ${getGroupSetting(chatId, "disablelinking")}  (true|false)`,
@@ -2498,17 +2793,17 @@ Toxicity score: ${result.score}`
                                     `  linkexempt: ${getGroupSetting(chatId, "linkexempt")}  (true|false)`,
                                     "",
                                     "Warnings",
-                                    `  warntoggle: ${getGroupSetting(chatId, "warntoggle")}  (true|false)`,
+                                    `  warnenabled: ${getGroupSetting(chatId, "warntoggle")}  (true|false)`,
                                     `  warntrusted: ${getGroupSetting(chatId, "warntrusted")}  (true|false)`,
                                     `  warnlimit: ${getGroupSetting(chatId, "warnlimit")}  (1-20)`,
-                                    `  warnaction: ${getGroupSetting(chatId, "warnaction").join(" ")}  (kick, ban [duration], mute [duration] and notify, in any mix, but not mute with kick)`,
+                                    `  warnaction: ${getGroupSetting(chatId, "warnaction").join(" ")}  (kick, ban [duration], shush [duration] and notify, in any mix, but not shush with kick)`,
                                     `  warnexpiry: ${getGroupSetting(chatId, "warnexpiry")}  (days, 0 for never)`,
                                     `  warncurses: ${extras.curseSettings(chatId).limit}  (0-50, 0 for off)`,
                                     `  warncursestime: ${extras.curseSettings(chatId).minutes}  (minutes, 1-60)`,
                                     "",
                                     "Menu",
                                     `  menudeletetime: ${getGroupSetting(chatId, "menudeletetime")}  (0 or 15-60 seconds, 0 keeps the menu)`,
-                                    ...(Math.random() < 0.3 ? [`  helpmenutoggle: ${getGroupSetting(chatId, "enablehelpmenu")}  (true|false)`] : []),
+                                    ...(Math.random() < 0.3 ? [`  helpmenuenabled: ${getGroupSetting(chatId, "enablehelpmenu")}  (true|false)`] : []),
                                     "",
                                     "To update: !mod <key> <value>",
                                     "Extra: !mod test checks whether the bot is a group admin.",
@@ -2520,7 +2815,7 @@ Toxicity score: ${result.score}`
                             continue;
                         }
 
-                        if (args[1] === "test") {
+                        if (args[1]?.toLowerCase() === "test") {
                             const botAdmin = await isBotAdmin(chatId);
                             await reply(
                                 sock,
@@ -2537,8 +2832,10 @@ Toxicity score: ${result.score}`
                         // !mod antibadword
                         // ----------------------------
 
-                        const setting =
-                            args[1];
+                        const setting = modSetting(args[1]);
+                        if (MOD_TOGGLES.has(setting) && args[2] && Object.hasOwn(TOGGLE_WORDS, args[2].toLowerCase())) {
+                            args[2] = TOGGLE_WORDS[args[2].toLowerCase()];
+                        }
 
 
                         if (
@@ -2658,7 +2955,7 @@ Toxicity score: ${result.score}`
                         // This controls the logging level for bad word detection sent in the whatsapp message. It can be set to silent, info, or debug. Silent means no logging, info means basic logging (only the toxic percentage), and debug means detailed logging (all percentage, the old code).
                         // ----------------------------
                         
-                        if (args[1] === "badwordlog") {
+                        if (setting === "badwordlog") {
                             // Show current value
                             if (args.length === 2) {
                                 const value = getGroupSetting(chatId, "badwordlog");
@@ -2678,29 +2975,29 @@ Toxicity score: ${result.score}`
                         }
 
                         // Welcome message stuff
-                        if (args[1] === "welcomeMsgEnabled") {
+                        if (setting === "welcomeenabled") {
                             // Show current value
                             if (args.length === 2) {
                                 const value = getGroupSetting(chatId, "welcomeMsgEnabled");
-                                await reply(sock, msg, `welcomeMsgEnabled is currently ${value}`);
+                                await reply(sock, msg, `welcomeenabled is currently ${value}`);
                                 continue;
                             }
                             // Set new value
                             const value = args[2].toLowerCase();
                             if (!["true", "false"].includes(value)) {
-                                await reply(sock, msg, "Usage: !mod welcomeMsgEnabled <true|false>");
+                                await reply(sock, msg, "Usage: !mod welcomeenabled <true|false>");
                                 continue;
                             }
                             setGroupSetting(chatId, "welcomeMsgEnabled", value === "true");
-                            await reply(sock, msg, `welcomeMsgEnabled set to ${value}`);
+                            await reply(sock, msg, `welcomeenabled set to ${value}`);
                             continue;
                         }
 
-                        if (args[1] === "welcomeMsg") {
+                        if (setting === "welcomemsg") {
                             // Show current value
                             if (args.length === 2) {
                                 const value = getGroupSetting(chatId, "welcomeMsg");
-                                await reply(sock, msg, `welcomeMsg is currently ${value}`);
+                                await reply(sock, msg, `welcomemsg is currently ${value}`);
                                 continue;
                             }
                             // Set new value
@@ -2710,12 +3007,70 @@ Toxicity score: ${result.score}`
                                 .replace(/^[ \t]+/, "")
                                 .replace(/^\r?\n/, "");
                             setGroupSetting(chatId, "welcomeMsg", value);
-                            await reply(sock, msg, `welcomeMsg set to ${value}`);
+                            await reply(sock, msg, `welcomemsg set to ${value}`);
                             continue;
                         }
 
                         // !mod gamesenabled <true|false> - Enable or disable games in this group
-                        if (args[1]?.toLowerCase() === "gamesenabled") {
+                        if (setting === "communitywide") {
+                            const inCommunity = Boolean(getGroupSettings(chatId).community);
+                            if (args.length === 2) {
+                                await reply(sock, msg, `communitywide is currently ${getGroupSetting(chatId, "communitywide")}${inCommunity ? "" : ". This group is not in a community."}`);
+                                continue;
+                            }
+                            const value = args[2].toLowerCase();
+                            if (!["true", "false"].includes(value)) {
+                                await reply(sock, msg, "Usage: !mod communitywide <true|false>");
+                                continue;
+                            }
+                            setGroupSetting(chatId, "communitywide", value === "true");
+                            await reply(
+                                sock,
+                                msg,
+                                value === "false"
+                                    ? "communitywide set to false. This group keeps its own settings and warnings."
+                                    : inCommunity
+                                        ? "communitywide set to true. Settings and warnings are shared with the rest of the community, apart from settings marked local."
+                                        : "communitywide set to true. This group is not in a community, so nothing changes until it joins one."
+                            );
+                            continue;
+                        }
+
+                        if (setting === "local") {
+                            const own = getGroupSettings(chatId);
+                            if (args.length === 2) {
+                                const names = own.localsettings.map(modNameOf);
+                                const note = communityOf(chatId) ? "" : "\nThis group does not share with a community right now, so every setting is its own anyway.";
+                                await reply(
+                                    sock,
+                                    msg,
+                                    `Local settings: ${names.length ? [...new Set(names)].join(", ") : "none"}.\nUse !mod local <setting> to keep a setting to this group, or !mod local <setting> off to follow the community again.${note}`
+                                );
+                                continue;
+                            }
+                            const name = modSetting(args[2]);
+                            const keys = MOD_KEYS[name];
+                            if (!keys) {
+                                await reply(sock, msg, "Unknown setting. Use one of the names from !mod, like welcomeenabled or gamesenabled.");
+                                continue;
+                            }
+                            if (keys.some(key => isLocalOnly(key))) {
+                                await reply(sock, msg, `${name} is always set per group, so it never follows the community.`);
+                                continue;
+                            }
+                            const off = args[3] && ["off", "false", "no", "0", "disable", "disabled"].includes(args[3].toLowerCase());
+                            setLocalSetting(chatId, keys, !off);
+                            await reply(
+                                sock,
+                                msg,
+                                off
+                                    ? `${name} follows the community again.`
+                                    : `${name} is now kept to this group. Changing it here won't touch the rest of the community.`
+                            );
+                            continue;
+                        }
+
+                        if (setting === "gamesenabled") {
                             // Show current value
                             if (args.length === 2) {
                                 const value = getGroupSetting(chatId, "gamesenabled");
@@ -2734,7 +3089,7 @@ Toxicity score: ${result.score}`
                         }
 
                         // !mod casinoenabled <true|false> - blackjack and slots, off by default and separate from gamesenabled
-                        if (args[1]?.toLowerCase() === "casinoenabled") {
+                        if (setting === "casinoenabled") {
                             if (args.length === 2) {
                                 await reply(sock, msg, `casinoenabled is currently ${getGroupSetting(chatId, "casinoenabled")}`);
                                 continue;
@@ -2755,14 +3110,77 @@ Toxicity score: ${result.score}`
                             continue;
                         }
 
-                        if (args[1]?.toLowerCase() === "downloadmedia") {
+                        if (setting === "pointsenabled") {
                             if (args.length === 2) {
-                                await reply(sock, msg, `downloadmedia is currently ${getGroupSetting(chatId, "downloadmedia")}`);
+                                await reply(sock, msg, `pointsenabled is currently ${getGroupSetting(chatId, "pointsenabled")}`);
                                 continue;
                             }
                             const value = args[2].toLowerCase();
                             if (!["true", "false"].includes(value)) {
-                                await reply(sock, msg, "Usage: !mod downloadmedia <true|false>");
+                                await reply(sock, msg, "Usage: !mod pointsenabled <true|false>");
+                                continue;
+                            }
+                            setGroupSetting(chatId, "pointsenabled", value === "true");
+                            await reply(
+                                sock,
+                                msg,
+                                value === "true"
+                                    ? "pointsenabled set to true. !casino points, ranks and the leaderboard work here, and game wins earn points."
+                                    : "pointsenabled set to false. Points are switched off in this chat. Nothing is lost, they come back when it is turned on again."
+                            );
+                            continue;
+                        }
+
+                        if (setting === "gambleenabled") {
+                            if (args.length === 2) {
+                                await reply(sock, msg, `gambleenabled is currently ${getGroupSetting(chatId, "gambleenabled")}`);
+                                continue;
+                            }
+                            const value = args[2].toLowerCase();
+                            if (!["true", "false"].includes(value)) {
+                                await reply(sock, msg, "Usage: !mod gambleenabled <true|false>");
+                                continue;
+                            }
+                            setGroupSetting(chatId, "gambleenabled", value === "true");
+                            await reply(
+                                sock,
+                                msg,
+                                value === "true"
+                                    ? "gambleenabled set to true. !casino gamble and !casino duel work here as long as pointsenabled is also on."
+                                    : "gambleenabled set to false. !casino gamble and !casino duel are switched off in this chat."
+                            );
+                            continue;
+                        }
+
+                        if (setting === "hotpotatoenabled") {
+                            if (args.length === 2) {
+                                await reply(sock, msg, `hotpotatoenabled is currently ${getGroupSetting(chatId, "hotpotatoenabled")}`);
+                                continue;
+                            }
+                            const value = args[2].toLowerCase();
+                            if (!["true", "false"].includes(value)) {
+                                await reply(sock, msg, "Usage: !mod hotpotatoenabled <true|false>");
+                                continue;
+                            }
+                            setGroupSetting(chatId, "hotpotatoenabled", value === "true");
+                            await reply(
+                                sock,
+                                msg,
+                                value === "true"
+                                    ? "hotpotatoenabled set to true. Hot potato works here as long as gamesenabled is also on."
+                                    : "hotpotatoenabled set to false. Nobody can start a hot potato in this chat, but one that is already running finishes."
+                            );
+                            continue;
+                        }
+
+                        if (setting === "downloadsenabled") {
+                            if (args.length === 2) {
+                                await reply(sock, msg, `downloadsenabled is currently ${getGroupSetting(chatId, "downloadmedia")}`);
+                                continue;
+                            }
+                            const value = args[2].toLowerCase();
+                            if (!["true", "false"].includes(value)) {
+                                await reply(sock, msg, "Usage: !mod downloadsenabled <true|false>");
                                 continue;
                             }
                             setGroupSetting(chatId, "downloadmedia", value === "true");
@@ -2770,21 +3188,21 @@ Toxicity score: ${result.score}`
                                 sock,
                                 msg,
                                 value === "true"
-                                    ? "downloadmedia set to true. !song and !video work in this chat."
-                                    : "downloadmedia set to false. !song and !video are switched off in this chat."
+                                    ? "downloadsenabled set to true. !song and !video work in this chat."
+                                    : "downloadsenabled set to false. !song and !video are switched off in this chat."
                             );
                             continue;
                         }
 
-                        // !mod helpmenutoggle <true|false> turns the help menu on for this chat, off by default
-                        if (args[1]?.toLowerCase() === "helpmenutoggle") {
+                        // !mod helpmenuenabled <true|false> turns the help menu on for this chat, off by default
+                        if (setting === "helpmenuenabled") {
                             if (args.length === 2) {
-                                await reply(sock, msg, `helpmenutoggle is currently ${getGroupSetting(chatId, "enablehelpmenu")}`);
+                                await reply(sock, msg, `helpmenuenabled is currently ${getGroupSetting(chatId, "enablehelpmenu")}`);
                                 continue;
                             }
                             const value = args[2].toLowerCase();
                             if (!["true", "false"].includes(value)) {
-                                await reply(sock, msg, "Usage: !mod helpmenutoggle <true|false>");
+                                await reply(sock, msg, "Usage: !mod helpmenuenabled <true|false>");
                                 continue;
                             }
                             if (value === "true") {
@@ -2795,15 +3213,15 @@ Toxicity score: ${result.score}`
                                 continue;
                             }
                             setGroupSetting(chatId, "enablehelpmenu", false);
-                            await reply(sock, msg, "helpmenutoggle set to false");
+                            await reply(sock, msg, "helpmenuenabled set to false");
                             continue;
                         }
 
-                        // !mod forcehelpmenutoggle skips the random chance and just turns the help menu on for this chat.
+                        // !mod forcehelpmenuenabled skips the random chance and just turns the help menu on for this chat.
                         // its left out of the lists on purpose
-                        if (args[1]?.toLowerCase() === "forcehelpmenutoggle") {
+                        if (setting === "forcehelpmenuenabled") {
                             setGroupSetting(chatId, "enablehelpmenu", true);
-                            await replyTemporary(sock, msg, "helpmenutoggle set to true", 5);
+                            await replyTemporary(sock, msg, "helpmenuenabled set to true", 5);
                             setTimeout(() => {
                                 sock.sendMessage(chatId, { delete: msg.key }).catch(() => {});
                             }, 5000);
@@ -2811,7 +3229,7 @@ Toxicity score: ${result.score}`
                         }
 
                         // !mod warntrusted <true|false>  trusted people and group admins can be warned, on by default
-                        if (args[1]?.toLowerCase() === "warntrusted") {
+                        if (setting === "warntrusted") {
                             if (args.length === 2) {
                                 await reply(sock, msg, `warntrusted is currently ${getGroupSetting(chatId, "warntrusted")}. Use !mod warntrusted <true|false>.`);
                                 continue;
@@ -2833,7 +3251,7 @@ Toxicity score: ${result.score}`
                         }
 
                         // !mod trustedonly <true|false>  only trusted people and group admins can use the bot in this chat
-                        if (args[1]?.toLowerCase() === "trustedonly") {
+                        if (setting === "trustedonly") {
                             if (args.length === 2) {
                                 await reply(sock, msg, `trustedonly is currently ${getGroupSetting(chatId, "trustedonly")}`);
                                 continue;
@@ -2985,20 +3403,20 @@ Toxicity score: ${result.score}`
                         }
 
                         // ----------------------------
-                        // !mod warntoggle <true|false>
+                        // !mod warnenabled <true|false>
                         // turns the warn commands on or off in this group
                         // ----------------------------
 
-                        if (setting.toLowerCase() === "warntoggle") {
+                        if (setting === "warnenabled") {
                             // show the current value
                             if (args.length === 2) {
-                                await reply(sock, msg, `warntoggle is currently ${getGroupSetting(chatId, "warntoggle")}`);
+                                await reply(sock, msg, `warnenabled is currently ${getGroupSetting(chatId, "warntoggle")}`);
                                 continue;
                             }
 
                             const value = args[2].toLowerCase();
                             if (!["true", "false"].includes(value)) {
-                                await reply(sock, msg, "Usage: !mod warntoggle <true|false>");
+                                await reply(sock, msg, "Usage: !mod warnenabled <true|false>");
                                 continue;
                             }
 
@@ -3007,8 +3425,8 @@ Toxicity score: ${result.score}`
                                 sock,
                                 msg,
                                 value === "true"
-                                    ? "warntoggle set to true. The warn commands are turned on."
-                                    : "warntoggle set to false. The warn commands are turned off."
+                                    ? "warnenabled set to true. The warn commands are turned on."
+                                    : "warnenabled set to false. The warn commands are turned off."
                             );
                             continue;
                         }
@@ -3018,7 +3436,7 @@ Toxicity score: ${result.score}`
                         // how many seconds the !mod menu and the unknown setting list stay up before the bot deletes them, 0 keeps them
                         // ----------------------------
 
-                        if (setting.toLowerCase() === "menudeletetime") {
+                        if (setting === "menudeletetime") {
                             // show the current value
                             if (args.length === 2) {
                                 await reply(sock, msg, `menudeletetime is currently ${getGroupSetting(chatId, "menudeletetime")}. Use !mod menudeletetime <0|15-60>, 0 keeps the menu.`);
@@ -3047,7 +3465,7 @@ Toxicity score: ${result.score}`
                         // how many warnings someone can get before the bot does the warnaction
                         // ----------------------------
 
-                        if (setting.toLowerCase() === "warnlimit") {
+                        if (setting === "warnlimit") {
                             // show the current value
                             if (args.length === 2) {
                                 await reply(sock, msg, `warnlimit is currently ${getGroupSetting(chatId, "warnlimit")}`);
@@ -3066,27 +3484,27 @@ Toxicity score: ${result.score}`
                         }
 
                         // ----------------------------
-                        // !mod warnaction <kick|ban|mute|notify> [duration]
+                        // !mod warnaction <kick|ban|shush|notify> [duration]
                         // what the bot does when someone hits the warn limit. kick, ban, mute and notify can be used together, except mute and kick. a ban or a mute can have a time on it, 0 or no time means it never ends
                         // ----------------------------
 
-                        if (setting.toLowerCase() === "warnaction") {
+                        if (setting === "warnaction") {
                             // show the current value
                             if (args.length === 2) {
                                 const current = getGroupSetting(chatId, "warnaction");
                                 const length = getGroupSetting(chatId, "warnbanduration");
                                 const lasts = length ? `for ${extras.describeDuration(length)}` : "with no end";
-                                await reply(sock, msg, `warnaction is currently ${current.join(" ")}${current.includes("ban") ? ` (the ban lasts ${lasts})` : ""}${current.includes("mute") ? ` (the mute lasts ${lasts})` : ""}`);
+                                await reply(sock, msg, `warnaction is currently ${current.join(" ")}${current.includes("ban") ? ` (the ban lasts ${lasts})` : ""}${current.includes("shush") ? ` (the shush lasts ${lasts})` : ""}`);
                                 continue;
                             }
 
-                            const usage = "Usage: !mod warnaction <kick|ban|mute|notify> [duration]\nkick, ban, mute and notify can be used together, for example !mod warnaction kick ban 2h, but mute can't go with kick. A duration is something like 2h, 90min or 1h30min (1 minute to 30 days) and only goes with ban or mute. Use 0 or leave it out for one with no end.";
+                            const usage = "Usage: !mod warnaction <kick|ban|shush|notify> [duration]\nkick, ban, shush and notify can be used together, for example !mod warnaction kick ban 2h, but shush can't go with kick. A duration is something like 2h, 90min or 1h30min (1 minute to 30 days) and only goes with ban or shush. Use 0 or leave it out for one with no end.";
 
                             // the actions come first, whatever is left over is the ban time
                             const picked = [];
                             let rest = args.slice(2);
-                            while (rest.length && ["kick", "ban", "mute", "notify"].includes(rest[0].toLowerCase())) {
-                                const word = rest[0].toLowerCase();
+                            while (rest.length && ["kick", "ban", "shush", "mute", "notify"].includes(rest[0].toLowerCase())) {
+                                const word = rest[0].toLowerCase() === "mute" ? "shush" : rest[0].toLowerCase();
                                 if (!picked.includes(word)) {
                                     picked.push(word);
                                 }
@@ -3098,15 +3516,15 @@ Toxicity score: ${result.score}`
                                 continue;
                             }
 
-                            if (picked.includes("mute") && picked.includes("kick")) {
-                                await reply(sock, msg, "mute can't be used with kick, a kicked person has no messages left to delete.");
+                            if (picked.includes("shush") && picked.includes("kick")) {
+                                await reply(sock, msg, "shush can't be used with kick, a kicked person has no messages left to delete.");
                                 continue;
                             }
 
                             // only a ban or a mute takes a time, 0 means it never ends
                             let duration = 0;
                             if (rest.length) {
-                                duration = picked.includes("ban") || picked.includes("mute") ? extras.parseBanTime(rest.join("")) : null;
+                                duration = picked.includes("ban") || picked.includes("shush") ? extras.parseBanTime(rest.join("")) : null;
                                 if (duration === null) {
                                     await reply(sock, msg, usage);
                                     continue;
@@ -3114,7 +3532,7 @@ Toxicity score: ${result.score}`
                             }
 
                             setGroupSetting(chatId, "warnaction", picked);
-                            if (picked.includes("ban") || picked.includes("mute")) {
+                            if (picked.includes("ban") || picked.includes("shush")) {
                                 setGroupSetting(chatId, "warnbanduration", duration);
                             }
 
@@ -3125,7 +3543,7 @@ Toxicity score: ${result.score}`
                             if (picked.includes("ban")) {
                                 effects.push(duration ? `are banned from using the bot for ${extras.describeDuration(duration)}` : "are banned from using the bot until someone unbans them");
                             }
-                            if (picked.includes("mute")) {
+                            if (picked.includes("shush")) {
                                 effects.push(duration ? `have their messages deleted for ${extras.describeDuration(duration)}` : "have their messages deleted until someone unmutes them");
                             }
                             if (picked.includes("notify")) {
@@ -3140,7 +3558,7 @@ Toxicity score: ${result.score}`
                         // warnings older than this many days stop counting, 0 means they never expire
                         // ----------------------------
 
-                        if (setting.toLowerCase() === "warnexpiry") {
+                        if (setting === "warnexpiry") {
                             // show the current value
                             if (args.length === 2) {
                                 await reply(sock, msg, `warnexpiry is currently ${getGroupSetting(chatId, "warnexpiry")}`);
@@ -3169,7 +3587,7 @@ Toxicity score: ${result.score}`
                         // how many deleted curse messages in the window before a warning, 0 means off
                         // ----------------------------
 
-                        if (setting.toLowerCase() === "warncurses") {
+                        if (setting === "warncurses") {
                             const current = extras.curseSettings(chatId);
                             // show the current value
                             if (args.length === 2) {
@@ -3199,7 +3617,7 @@ Toxicity score: ${result.score}`
                         // how many minutes the curse messages are counted over, it starts at someones first deleted message
                         // ----------------------------
 
-                        if (setting.toLowerCase() === "warncursestime") {
+                        if (setting === "warncursestime") {
                             const current = extras.curseSettings(chatId);
                             // show the current value
                             if (args.length === 2) {
@@ -3224,7 +3642,7 @@ Toxicity score: ${result.score}`
                         // lets group admins and trusted people post links even when linking is off
                         // ----------------------------
 
-                        if (setting.toLowerCase() === "linkexempt") {
+                        if (setting === "linkexempt") {
                             // Show current value
                             if (args.length === 2) {
                                 await reply(sock, msg, `linkexempt is currently ${getGroupSetting(chatId, "linkexempt")}`);
@@ -3248,15 +3666,15 @@ Toxicity score: ${result.score}`
                             continue;
                         }
 
-                        // !mod toggleai [true|false] switches the ai on or off for this chat
-                        if (setting.toLowerCase() === "toggleai") {
+                        // !mod aienabled [true|false] switches the ai on or off for this chat
+                        if (setting === "aienabled") {
                             // no value given just flips whatever it is now
                             let value = !getGroupSetting(chatId, "toggleai");
 
                             if (args.length > 2) {
                                 const wanted = args[2].toLowerCase();
                                 if (!["true", "false"].includes(wanted)) {
-                                    await reply(sock, msg, "Usage: !mod toggleai <true|false>, or !mod toggleai on its own to flip it.");
+                                    await reply(sock, msg, "Usage: !mod aienabled <true|false>, or !mod aienabled on its own to flip it.");
                                     continue;
                                 }
                                 value = wanted === "true";
@@ -3267,21 +3685,226 @@ Toxicity score: ${result.score}`
                                 sock,
                                 msg,
                                 value
-                                    ? "toggleai set to true. The AI commands work in this chat again."
-                                    : "toggleai set to false. The AI commands are switched off in this chat."
+                                    ? "aienabled set to true. The AI commands work in this chat again."
+                                    : "aienabled set to false. The AI commands are switched off in this chat."
                             );
                             continue;
                         }
 
-                        // !mod drunkmode [true|false] makes every reply in this chat come out drunk
-                        if (setting.toLowerCase() === "drunkmode") {
+                        if (setting === "antispam") {
+                            let value = !getGroupSetting(chatId, "antispam");
+
+                            if (args.length > 2) {
+                                const wanted = args[2].toLowerCase();
+                                if (!["true", "false"].includes(wanted)) {
+                                    await reply(sock, msg, "Usage: !mod antispam <true|false>, or !mod antispam on its own to flip it.");
+                                    continue;
+                                }
+                                value = wanted === "true";
+                            }
+
+                            setGroupSetting(chatId, "antispam", value);
+                            await reply(
+                                sock,
+                                msg,
+                                value
+                                    ? "antispam set to true. People who send too many messages too fast get their messages deleted and punished with the spamaction. I can only delete them if I am an admin."
+                                    : "antispam set to false. Flooding is not checked in this chat."
+                            );
+                            continue;
+                        }
+
+                        if (setting === "spamaction") {
+                            const usage = "Usage: !mod spamaction <delete|warn|shush> [duration]\ndelete only removes the flood, warn also gives a warning (!mod warnaction decides what happens at the limit), shush also deletes everything they send for a while. A duration like 10min or 2h only goes with shush, 0 means until someone unshushes them.";
+
+                            if (args.length === 2) {
+                                const current = getGroupSetting(chatId, "spamaction");
+                                const length = getGroupSetting(chatId, "spamduration");
+                                await reply(sock, msg, `spamaction is currently ${current}${current === "shush" ? ` (the shush lasts ${length ? extras.describeDuration(length) : "until someone unshushes them"})` : ""}`);
+                                continue;
+                            }
+
+                            const action = args[2].toLowerCase() === "mute" ? "shush" : args[2].toLowerCase();
+                            if (!["delete", "warn", "shush"].includes(action)) {
+                                await reply(sock, msg, usage);
+                                continue;
+                            }
+
+                            let duration = null;
+                            if (args.length > 3) {
+                                duration = action === "shush" ? extras.parseBanTime(args.slice(3).join("")) : null;
+                                if (duration === null) {
+                                    await reply(sock, msg, usage);
+                                    continue;
+                                }
+                            }
+
+                            setGroupSetting(chatId, "spamaction", action);
+                            if (duration !== null) {
+                                setGroupSetting(chatId, "spamduration", duration);
+                            }
+
+                            const length = getGroupSetting(chatId, "spamduration");
+                            await reply(
+                                sock,
+                                msg,
+                                action === "delete"
+                                    ? "spamaction set to delete. Flood messages are deleted and nothing else happens."
+                                    : action === "warn"
+                                        ? "spamaction set to warn. Flood messages are deleted and the person gets a warning."
+                                        : `spamaction set to shush. Flood messages are deleted and the person is shushed ${length ? `for ${extras.describeDuration(length)}` : "until someone unshushes them"}.`
+                            );
+                            continue;
+                        }
+
+                        if (setting === "badwordthreshold") {
+                            if (!trusted) {
+                                await reply(sock, msg, "You aren't trusted.");
+                                continue;
+                            }
+                            const usage = `Usage: !mod badwordthreshold <0.5-0.99|default>\nHow sure the filter has to be before it deletes a message. Lower catches more but gets things wrong more often. The default is ${DEFAULT_BADWORD_THRESHOLD}.`;
+
+                            if (args.length === 2) {
+                                await reply(sock, msg, `badwordthreshold is currently ${badwordThreshold(chatId)}\n${usage}`);
+                                continue;
+                            }
+
+                            const wanted = args[2].toLowerCase();
+                            if (wanted === "default") {
+                                setGroupSetting(chatId, "badwordthreshold", null);
+                                await reply(sock, msg, `badwordthreshold is back to the default (${DEFAULT_BADWORD_THRESHOLD}).`);
+                                continue;
+                            }
+
+                            const value = /^(0?\.\d+|1)$/.test(wanted) ? Number(wanted) : NaN;
+                            if (!Number.isFinite(value) || value < 0.5 || value > 0.99) {
+                                await reply(sock, msg, usage);
+                                continue;
+                            }
+
+                            setGroupSetting(chatId, "badwordthreshold", value);
+                            await reply(sock, msg, `badwordthreshold set to ${value}. Messages that score ${value} or higher get deleted when antibadword is on.`);
+                            continue;
+                        }
+
+                        if (setting === "spamcounts") {
+                            const kinds = ["messages", "stickers", "media"];
+                            const usage = "Usage: !mod spamcounts <all|messages|stickers|media>, pick one or more, like !mod spamcounts messages stickers";
+                            if (args.length === 2) {
+                                await reply(sock, msg, `spamcounts is currently ${getGroupSetting(chatId, "spamcounts").join(", ")}\n${usage}`);
+                                continue;
+                            }
+                            const picked = args.slice(2).join(" ").toLowerCase().split(/[\s,]+/).filter(Boolean);
+                            const chosen = picked.includes("all")
+                                ? kinds
+                                : [...new Set(picked.map(word => ({ message: "messages", text: "messages", sticker: "stickers" })[word] || word))];
+                            if (!chosen.length || chosen.some(kind => !kinds.includes(kind))) {
+                                await reply(sock, msg, usage);
+                                continue;
+                            }
+                            const ordered = kinds.filter(kind => chosen.includes(kind));
+                            setGroupSetting(chatId, "spamcounts", ordered);
+                            await reply(
+                                sock,
+                                msg,
+                                `spamcounts set to ${ordered.length === kinds.length ? "all" : ordered.join(", ")}. Antispam only counts ${ordered.length === kinds.length ? "everything" : ordered.join(" and ")} now. Raid mode still counts everything.`
+                            );
+                            continue;
+                        }
+
+                        if (setting === "spammessages" || setting === "spamseconds") {
+                            const name = setting.toLowerCase();
+                            const isCount = name === "spammessages";
+                            const [min, max] = isCount ? [2, 50] : [2, 120];
+                            const now = extras.spamSettings(chatId);
+                            const usage = isCount
+                                ? `Usage: !mod spammessages <${min}-${max}|default>\nHow many messages one person can send inside the spamseconds window before it counts as spam.`
+                                : `Usage: !mod spamseconds <${min}-${max}|default>\nHow long the window is, in seconds, for counting spammessages.`;
+
+                            if (args.length === 2) {
+                                await reply(sock, msg, `${name} is currently ${isCount ? now.count : now.seconds}\n${usage}`);
+                                continue;
+                            }
+
+                            const wanted = args[2].toLowerCase();
+                            if (wanted === "default") {
+                                setGroupSetting(chatId, name, null);
+                                const after = extras.spamSettings(chatId);
+                                await reply(sock, msg, `${name} is back to the default (${isCount ? after.count : after.seconds}).`);
+                                continue;
+                            }
+
+                            const value = /^\d+$/.test(wanted) ? Number(wanted) : NaN;
+                            if (!Number.isInteger(value) || value < min || value > max) {
+                                await reply(sock, msg, usage);
+                                continue;
+                            }
+
+                            setGroupSetting(chatId, name, value);
+                            const after = extras.spamSettings(chatId);
+                            await reply(sock, msg, `${name} set to ${value}. Antispam now catches more than ${after.count} messages in ${after.seconds} seconds.`);
+                            continue;
+                        }
+
+                        if (setting === "raidmode") {
+                            const active = Boolean(getGroupSetting(chatId, "raidmode"));
+                            let value = !active;
+
+                            if (args.length > 2) {
+                                const wanted = args[2].toLowerCase();
+                                if (!["true", "false", "on", "off"].includes(wanted)) {
+                                    await reply(sock, msg, "Usage: !mod raidmode <on|off>, or !mod raidmode on its own to flip it.");
+                                    continue;
+                                }
+                                value = wanted === "true" || wanted === "on";
+                            }
+
+                            if (value === active) {
+                                await reply(sock, msg, `raidmode is already ${active ? "on" : "off"}.`);
+                                continue;
+                            }
+
+                            if (value) {
+                                const slow = Number(getGroupSetting(chatId, "slowmode")) || 0;
+                                setGroupSetting(chatId, "raidsaved", {
+                                    slowmode: slow,
+                                    disablelinking: Boolean(getGroupSetting(chatId, "disablelinking")),
+                                    trustedonly: Boolean(getGroupSetting(chatId, "trustedonly"))
+                                });
+                                setGroupSetting(chatId, "slowmode", slow >= 10 ? slow : 10);
+                                setGroupSetting(chatId, "disablelinking", true);
+                                setGroupSetting(chatId, "trustedonly", true);
+                                setGroupSetting(chatId, "raidmode", true);
+                                const botAdmin = await isBotAdmin(chatId);
+                                await reply(
+                                    sock,
+                                    msg,
+                                    "raidmode is on. Slowmode is 10 seconds, links are blocked, flooding is checked strictly (3 messages in 5 seconds) and I only listen to admins and trusted people." +
+                                    (botAdmin ? "" : " I am not a group admin, so I can't delete anything yet.") +
+                                    "\nTurn it off with !mod raidmode off."
+                                );
+                                continue;
+                            }
+
+                            const saved = getGroupSetting(chatId, "raidsaved") || {};
+                            setGroupSetting(chatId, "slowmode", Number(saved.slowmode) || 0);
+                            setGroupSetting(chatId, "disablelinking", Boolean(saved.disablelinking));
+                            setGroupSetting(chatId, "trustedonly", Boolean(saved.trustedonly));
+                            setGroupSetting(chatId, "raidsaved", null);
+                            setGroupSetting(chatId, "raidmode", false);
+                            await reply(sock, msg, "raidmode is off. Slowmode, link blocking and trustedonly are back to how they were before.");
+                            continue;
+                        }
+
+                        // !mod drunkmodeenabled [true|false] makes every reply in this chat come out drunk
+                        if (setting === "drunkmodeenabled") {
                             // no value given just flips whatever it is now
                             let value = !getGroupSetting(chatId, "drunkmode");
 
                             if (args.length > 2) {
                                 const wanted = args[2].toLowerCase();
                                 if (!["true", "false"].includes(wanted)) {
-                                    await reply(sock, msg, "Usage: !mod drunkmode <true|false>, or !mod drunkmode on its own to flip it.");
+                                    await reply(sock, msg, "Usage: !mod drunkmodeenabled <true|false>, or !mod drunkmodeenabled on its own to flip it.");
                                     continue;
                                 }
                                 value = wanted === "true";
@@ -3292,13 +3915,13 @@ Toxicity score: ${result.score}`
                                 sock,
                                 msg,
                                 value
-                                    ? "drunkmode set to true. The bot is drunk in this chat now."
-                                    : "drunkmode set to false. The bot is sober again."
+                                    ? "drunkmodeenabled set to true. The bot is drunk in this chat now."
+                                    : "drunkmodeenabled set to false. The bot is sober again."
                             );
                             continue;
                         }
 
-                        if (setting.toLowerCase() === "antibadwordreport") {
+                        if (setting === "antibadwordreport") {
                             if (args.length === 2) {
                                 await reply(sock, msg, `antibadwordreport is currently ${getGroupSetting(chatId, "antibadwordreport")}`);
                                 continue;
@@ -3322,20 +3945,20 @@ Toxicity score: ${result.score}`
                         }
 
                         // ----------------------------
-                        // !mod edgypreset <true|false>
+                        // !mod edgypresetenabled <true|false>
                         // lets this group pick the edgy preset for !ai setpersonality, it is off until someone turns it on
                         // ----------------------------
 
-                        if (setting.toLowerCase() === "edgypreset") {
+                        if (setting === "edgypresetenabled") {
                             // Show current value
                             if (args.length === 2) {
-                                await reply(sock, msg, `edgypreset is currently ${getGroupSetting(chatId, "edgypreset")}`);
+                                await reply(sock, msg, `edgypresetenabled is currently ${getGroupSetting(chatId, "edgypreset")}`);
                                 continue;
                             }
 
                             const value = args[2].toLowerCase();
                             if (!["true", "false"].includes(value)) {
-                                await reply(sock, msg, "Usage: !mod edgypreset <true|false>");
+                                await reply(sock, msg, "Usage: !mod edgypresetenabled <true|false>");
                                 continue;
                             }
 
@@ -3344,13 +3967,13 @@ Toxicity score: ${result.score}`
                                 sock,
                                 msg,
                                 value === "true"
-                                    ? "edgypreset set to true. The edgy preset can now be chosen with !ai setpersonality preset edgy."
-                                    : "edgypreset set to false. The edgy preset can no longer be chosen in this group. A personality that is already set stays until it is reset with !ai setpersonality reset."
+                                    ? "edgypresetenabled set to true. The edgy preset can now be chosen with !ai setpersonality preset edgy."
+                                    : "edgypresetenabled set to false. The edgy preset can no longer be chosen in this group. A personality that is already set stays until it is reset with !ai setpersonality reset."
                             );
                             continue;
                         }
 
-                        if (setting.toLowerCase() === "gametimer") {
+                        if (setting === "gametimer") {
                             if (args.length === 2) {
                                 const current = getGroupSetting(chatId, "gametimer");
                                 await reply(
@@ -3396,34 +4019,7 @@ Toxicity score: ${result.score}`
                                 "Unknown mod setting.",
                                 "",
                                 "Available settings:",
-                                "test - Check whether the bot is a group admin",
-                                "antibadword <true|false>",
-                                "antibadwordnosay <true|false>",
-                                "antibadwordreport <true|false>",
-                                "badwordlog <silent|info|debug>",
-                                "welcomeMsgEnabled <true|false>",
-                                "welcomeMsg <string>",
-                                "gamesenabled <true|false>",
-                                "casinoenabled <true|false>",
-                                "downloadmedia <true|false>",
-                                "trustedonly <true|false>",
-                                "toggleai <true|false>",
-                                "disablelinking <true|false>",
-                                "disablelinkingnosay <true|false>",
-                                "linkblocklist <add|remove|clear> <domain>",
-                                "linkwhitelist <add|remove|clear> <domain>",
-                                "linkexempt <true|false>",
-                                "warntoggle <true|false>",
-                                "warntrusted <true|false>",
-                                "warnlimit <1-20>",
-                                "warnaction <kick|ban|mute|notify [duration]>",
-                                "warnexpiry <0-365>",
-                                "warncurses <0-50>",
-                                "warncursestime <1-60>",
-                                "edgypreset <true|false>",
-                                "gametimer <10-3600 seconds|off>",
-                                ...(Math.random() < 0.3 ? ["helpmenutoggle <true|false>"] : []),
-                                "menudeletetime <0|15-60>"
+                                ...help.MOD_SETTINGS.filter(line => !line.startsWith("helpmenuenabled") || Math.random() < 0.3)
                             ].join("\n"),
                             getGroupSetting(chatId, "menudeletetime")
                         );
@@ -3505,10 +4101,16 @@ Toxicity score: ${result.score}`
                                     "sendmessage <group id or name> <message> - Send a message to a group the bot is in",
                                     "addmember <phone number> - Add a number to the group you run this in",
                                     "resetaimodel [model] - Put every chat back on the default ai model, or on one model",
+                                    "setttsdefault <local|nolocal> - Pick whether !tts and !ai -voice use the bot's own voices or Fish Audio first, for the whole bot",
                                     "imagegen <true|false|toggle> - Turn image generation (!ai imagine) on or off for the whole bot",
                                     "aicontrol <true|false|toggle> - Let the ai run bot commands for people in groups, for the whole bot",
-                                    "eastereggtoggle - Turn the easter eggs on or off in the group you run this in",
-                                    "forceeasteregg <duration|off> - Make every easter egg fire in the group you run this in, for testing",
+                                    "ailoop <true|false|toggle> - Let commands the ai runs use the ai again (up to 25 levels), needs aicontrol",
+                                    "toggleeastereggs - Turn the easter eggs on or off in the group you run this in",
+                                    "forceeastereggs <duration|off> - Make every easter egg fire in the group you run this in, for testing",
+                                    "casinodefbal <amount> - Set how many points new casino players start with",
+                                    "resetcasinobal - Put everyone's casino balance back to the starting amount",
+                                    "casinointrestrate <percent> - Set the interest on new casino loans, added every 12 hours",
+                                    "casinosaverate <percent> - Set the interest on new casino savings, added every 3 hours",
                                 ].join("\n")
                             );
 
@@ -3695,7 +4297,7 @@ Toxicity score: ${result.score}`
                                     id: chatId,
                                     isGroup,
                                     enabled: isGroup ? isGroupEnabled(chatId) : null,
-                                    currentSettings: isGroup ? getGroupSettings(chatId) : null,
+                                    currentSettings: isGroup ? getEffectiveSettings(chatId) : null,
                                     groupMetadata,
                                     groupMetadataError
                                 },
@@ -3853,18 +4455,64 @@ Toxicity score: ${result.score}`
                             }
                         } else if (subcommand === "forceban") {
                             await reply(sock, msg, extras.forceBanCommand(args.slice(2)));
-                        } else if (subcommand === "eastereggtoggle") {
+                        } else if (subcommand === "casinodefbal") {
+                            const raw = args[2];
+                            if (!raw) {
+                                await reply(sock, msg, `New casino players start with ${casino.startPoints().toLocaleString("en-US")} points. Usage: !special casinodefbal <0-1000000>`);
+                                continue;
+                            }
+                            if (!/^\d{1,7}$/.test(raw) || Number(raw) > 1000000) {
+                                await reply(sock, msg, "Usage: !special casinodefbal <0-1000000>");
+                                continue;
+                            }
+                            casino.setStartPoints(Number(raw));
+                            await reply(sock, msg, `New casino players now start with ${Number(raw).toLocaleString("en-US")} points. Anyone who already has a balance keeps it.`);
+                        } else if (subcommand === "casinointrestrate" || subcommand === "casinointerestrate") {
+                            const raw = args[2];
+                            if (!raw) {
+                                await reply(sock, msg, `New casino loans get ${casino.interestRate()}% interest every 12 hours. Usage: !special casinointrestrate <0-100>`);
+                                continue;
+                            }
+                            const rate = Number(raw.replace(/%$/, ""));
+                            if (!/^\d{1,3}(\.\d{1,2})?%?$/.test(raw) || !(rate >= 0 && rate <= 100)) {
+                                await reply(sock, msg, "Usage: !special casinointrestrate <0-100>, for example 5 or 2.5");
+                                continue;
+                            }
+                            casino.setInterestRate(rate);
+                            await reply(sock, msg, `New casino loans now get ${rate}% interest every 12 hours. Loans people already have keep the rate they got.`);
+                        } else if (subcommand === "casinosaverate") {
+                            const raw = args[2];
+                            if (!raw) {
+                                await reply(sock, msg, `New casino savings get ${casino.saveRate()}% interest every 3 hours. Usage: !special casinosaverate <0-100>`);
+                                continue;
+                            }
+                            const rate = Number(raw.replace(/%$/, ""));
+                            if (!/^\d{1,3}(\.\d{1,2})?%?$/.test(raw) || !(rate >= 0 && rate <= 100)) {
+                                await reply(sock, msg, "Usage: !special casinosaverate <0-100>, for example 1 or 0.5");
+                                continue;
+                            }
+                            casino.setSaveRate(rate);
+                            await reply(sock, msg, `New casino savings now get ${rate}% interest every 3 hours. Savings people already have keep the rate they got.`);
+                        } else if (subcommand === "resetcasinobal") {
+                            const amount = casino.startPoints().toLocaleString("en-US");
+                            if ((args[2] || "").toLowerCase() !== "confirm") {
+                                await reply(sock, msg, `This puts all ${casino.playerCount()} casino balances back to ${amount} points, wipes every loan, investment and savings deposit, and clears this week's leaderboard. It can't be undone. Send !special resetcasinobal confirm to do it.`);
+                                continue;
+                            }
+                            const count = casino.resetBalances();
+                            await reply(sock, msg, `Reset ${count} casino ${count === 1 ? "balance" : "balances"} to ${amount} points.`);
+                        } else if (subcommand === "toggleeastereggs") {
                             if (!isGroup) {
-                                await reply(sock, msg, "!special eastereggtoggle must be run in a group.");
+                                await reply(sock, msg, "!special toggleeastereggs must be run in a group.");
                                 continue;
                             }
 
                             const eggsOn = getGroupSetting(chatId, "eastereggs") === false;
                             setGroupSetting(chatId, "eastereggs", eggsOn);
                             await reply(sock, msg, `Easter eggs are now ${eggsOn ? "on" : "off"} in this group.`);
-                        } else if (subcommand === "forceeasteregg") {
+                        } else if (subcommand === "forceeastereggs") {
                             if (!isGroup) {
-                                await reply(sock, msg, "!special forceeasteregg must be run in a group.");
+                                await reply(sock, msg, "!special forceeastereggs must be run in a group.");
                                 continue;
                             }
 
@@ -3877,7 +4525,7 @@ Toxicity score: ${result.score}`
 
                             const length = extras.parseBanTime(wanted);
                             if (!length || length > 24 * 60 * 60 * 1000) {
-                                await reply(sock, msg, "Usage: !special forceeasteregg <duration|off>, for example 10m or 2h. The most is 24h.");
+                                await reply(sock, msg, "Usage: !special forceeastereggs <duration|off>, for example 10m or 2h. The most is 24h.");
                                 continue;
                             }
 
@@ -3885,13 +4533,17 @@ Toxicity score: ${result.score}`
                             await reply(
                                 sock,
                                 msg,
-                                `Every easter egg will fire in this group for ${extras.describeDuration(length)}. Use !special forceeasteregg off to stop early.` +
-                                    (getGroupSetting(chatId, "eastereggs") === false ? " Easter eggs are turned off here though, so use !special eastereggtoggle first." : "")
+                                `Every easter egg will fire in this group for ${extras.describeDuration(length)}. Use !special forceeastereggs off to stop early.` +
+                                    (getGroupSetting(chatId, "eastereggs") === false ? " Easter eggs are turned off here though, so use !special toggleeastereggs first." : "")
                             );
+                        } else if (subcommand === "setttsdefault") {
+                            await reply(sock, msg, aitools.ttsDefaultCommand(args[2]));
                         } else if (subcommand === "imagegen") {
                             await reply(sock, msg, aitools.imagegenCommand(args[2]));
                         } else if (subcommand === "aicontrol") {
                             await reply(sock, msg, aitools.aiControlCommand(args[2]));
+                        } else if (subcommand === "ailoop") {
+                            await reply(sock, msg, aitools.aiLoopCommand(args[2]));
                         } else if (subcommand === "resetaimodel") {
                             await reply(sock, msg, aitools.resetAllChatModels(args[2]));
                         } else if (subcommand === "addmember") {

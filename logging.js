@@ -21,6 +21,7 @@ const COLORS = {
     white: "\x1b[37m",
     gray: "\x1b[90m",
     teal: "\x1b[38;5;36m",
+    orange: "\x1b[38;5;208m",
     reset: "\x1b[0m"
 };
 
@@ -31,8 +32,8 @@ const LEVELS = {
 };
 
 // Every colour can be set from the env: LOG_COLOR_TIME, LOG_COLOR_TAG,
-// LOG_COLOR_INFO, LOG_COLOR_WARN, LOG_COLOR_ERROR, LOG_COLOR_PHONE and
-// LOG_COLOR_GROUP. Use any name from COLORS above (not reset), or "none" for no
+// LOG_COLOR_INFO, LOG_COLOR_WARN, LOG_COLOR_ERROR, LOG_COLOR_PHONE,
+// LOG_COLOR_GROUP and LOG_COLOR_EDITED. Use any name from COLORS above (not reset), or "none" for no
 // colour. If it is blank or misspelled we just use the default.
 function colorFor(envName, fallback) {
     const wanted = (process.env[envName] || "").trim().toLowerCase();
@@ -230,7 +231,11 @@ function summarizeMessage({ msg, text, color = false }) {
     return parts.join(" ");
 }
 
-function formatMessage({ msg, text, date, color = useColor("stdout") }) {
+function formatMessage({ msg, text, date, color = useColor("stdout"), edited = false }) {
+    if (edited) {
+        const plain = `${timestamp(date)} ${summarizeMessage({ msg, text, color: false })}`;
+        return paint(plain, colorFor("LOG_COLOR_EDITED", "orange"), color);
+    }
     return `${paint(timestamp(date), "dim", color)} ${summarizeMessage({ msg, text, color })}`;
 }
 

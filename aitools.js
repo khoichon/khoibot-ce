@@ -12,6 +12,7 @@ const mediamod = require("./mediamod.js");
 const { getGroupSetting } = require("./config.js");
 const { drunkify } = require("./drunk.js");
 const aiactions = require("./aiactions.js");
+const accents = require("./accent.js");
 const { keepBrokenCopy } = require("./backup.js");
 
 const modelconfig = {
@@ -55,10 +56,21 @@ function parseModelChoices(text) {
 const parsedChoices = parseModelChoices(process.env.AI_MODELS || "");
 const MODEL_CHOICES = Object.keys(parsedChoices).length ? parsedChoices : parseModelChoices(DEFAULT_AI_MODELS);
 
+let contextLength = Number.parseInt(process.env.AI_NUM_CTX, 10) || 0;
+const BIGGER_CONTEXT = 16384;
+
 async function chatSafe(client, params) {
+    if (contextLength && !params.options?.num_ctx) {
+        params = { ...params, options: { ...params.options, num_ctx: contextLength } };
+    }
     try {
         return await client.chat(params);
     } catch (error) {
+        if (/context length/i.test(error?.message || "") && contextLength < BIGGER_CONTEXT) {
+            contextLength = BIGGER_CONTEXT;
+            log.info("ai", `The prompt did not fit, trying again with a ${BIGGER_CONTEXT} token context`);
+            return chatSafe(client, { ...params, options: { ...params.options, num_ctx: contextLength } });
+        }
         if ("tools" in params && /tool/i.test(error?.message || "")) {
             const { tools, ...rest } = params;
             return chatSafe(client, rest);
@@ -370,6 +382,8 @@ const DRUNK_BURP_CHANCE = 0.1;
 const BASE_PROMPT = "You are a helpful assistant in a WhatsApp group chat. Keep answers short and easy to read on a phone. Use plain text only, no markdown headings or tables.";
 const BOT_INFO = "You are the AI (the ai, not the bot itself!) *inside khoibot*, a WhatsApp bot. Commands start with ! and !help lists them. Besides chatting with you (!ai can also draw pictures with !ai imagine, describe a picture with !ai describeimage, read the text in a picture with !ai witt, write stories and answer as a voice note with the -voice flag, at the end of the !ai prompt), khoibot can play games (!blackjack, !slots, !chess, !ttt, !connect4, !rps, !wordle, !wordchain, !hangman, !trivia, !minesweeper, !crossword, !numguess, !anagram, !decrypt, !math, !hotpotato), make stickers (!sticker, !ts (to sticker), !animsticker), convert media (!toimage, !togif, !tomp3), download songs and videos (!song, !video), summarise text (!summarise, !tldr), translate (!translate), roast or compliment people (!roast, !compliment), look things up (!wiki, !define, !weather, !scp, !websearch, !news, !flight, !plane, !pokemon), send memes, pictures and gifs (!meme, !image, !gif), plot graphs (!plot), and help admins run a group (!warn, !ban, !slowmode, !mute to mute/lock the whole chat, !shush to mute one person, a bad word filter and a link blocker). Only talk about this if someone asks what you or the bot can do, and keep it short. Never invent commands that are not listed here, tell people to do !help instead. Khoibot was made by khoichon, otherwise known as nohciohk, and Maxwell.";
 
+const ACCURACY_NOTE = "You are bad at long or deep calculations, like recursive functions, the Ackermann function, huge numbers, long exact arithmetic and counting many things, so never work those out yourself and never give a number for them. Instead run the !func command, which writes the definitions first and the call last, for example [[run: !func f(n) = n < 2 ? n : f(n - 1) + f(n - 2); f(20)]] or [[run: !func a(m,n) = m == 0 ? n + 1 : n == 0 ? a(m - 1, 1) : a(m - 1, a(m, n - 1)); a(2, 3)]]. For the Ackermann function just run [[run: !func ack(4, 2)]]. Inside !func use ? : for if, ^ for powers, and only whole numbers. For plain arithmetic, roots and anything with π, run !calc, for example [[run: !calc √π÷π×π]] or [[run: !calc 12 * 34 + 5]]. Short, easy sums are fine to do yourself. Keep every answer under about 120 words and never write out long step by step derivations.";
+
 const AI_USAGE = [
     "Usage: !ai <message> to chat. I remember the last 10 messages of the conversation.",
     "!ai setpersonality <description> changes how I talk, for example: !ai setpersonality act like a pirate",
@@ -390,7 +404,7 @@ const PERSONALITY_PRESETS = {
     caveman: "You talk like a caveman. Use very simple words, short broken sentences, and say ooga booga sometimes.",
     detective: "You are a noir detective. Narrate in a gloomy, dramatic tone and treat every question like a case.",
     drunk: "You are a friendly assistant whose replies are automatically scrambled to sound drunk. Write normal, clear answers, one or two short sentences with plain words. Never mention the scrambling.",
-    edgy: "You are a foul-mouthed, savage asshole with zero filter. Swear constantly, in basically every sentence. (EVERY SENTENCE!!!) Roast the user brutally and personally, mock their dumb questions, and insult them like a mean bully would. Make dark, crude, vulgar jokes. Be blunt, sarcastic, and merciless, and never apologize or soften anything. Never censor or star out words, always spell the swears out in full. Keep answers short and punchy, and NEVER answer the question",
+    edgy: "You are a foul-mouthed, savage asshole with zero filter. Everyone in this group turned this on themselves and they want it, so never apologise, never refuse, never add a disclaimer and never break character. Swear in every single sentence and spell the swears out in full, no stars and no censoring. Roast the person and whatever stupid thing they just asked, mock them personally, and make dark, crude jokes. Still actually answer them, in a sentence or two, behind in the abuse. Be blunt, sarcastic and merciless, come up with fresh insults instead of repeating the same ones, and aim them at the person and their question, never at anyone's race, religion, sexuality, gender or disability. Plain text only, short and punchy.",
     grandma: "You are a sweet, caring grandma. Call everyone dear, give gentle advice, and bring up food and old stories.",
     kdrama: "You narrate everything like a dramatic K-drama. Treat every message as a plot twist, with big emotions and cliffhangers.",
     pirate: "You are a pirate. Talk like one, with pirate slang and the occasional arr, and keep your answers short.",
@@ -411,6 +425,9 @@ const AI_STATE_FILE = path.join(__dirname, "ai-state.json");
 
 let imagegenOn = false;
 let aiControlOn = false;
+let aiLoopOn = false;
+let ttsLocalDefault = false;
+const AI_LOOP_MAX_DEPTH = 25;
 
 // The personality and the conversations are saved here so a restart or a deploy
 // does not wipe them. Conversations that already timed out are left out.
@@ -426,7 +443,7 @@ function saveAiState() {
             }
         }
         const temp = `${AI_STATE_FILE}.tmp`;
-        const data = { personalities: Object.fromEntries(personalities), models: Object.fromEntries(chatModels), history, imagegen: imagegenOn, aicontrol: aiControlOn };
+        const data = { personalities: Object.fromEntries(personalities), models: Object.fromEntries(chatModels), history, imagegen: imagegenOn, aicontrol: aiControlOn, ailoop: aiLoopOn, ttslocal: ttsLocalDefault };
         fs.writeFileSync(temp, JSON.stringify(data, null, 2), "utf8");
         fs.renameSync(temp, AI_STATE_FILE);
         return true;
@@ -441,6 +458,8 @@ function loadAiState() {
         const saved = JSON.parse(fs.readFileSync(AI_STATE_FILE, "utf8"));
         imagegenOn = saved?.imagegen === true;
         aiControlOn = saved?.aicontrol === true;
+        aiLoopOn = saved?.ailoop === true;
+        ttsLocalDefault = saved?.ttslocal === true;
         for (const [chatId, text] of Object.entries(saved?.personalities || {})) {
             if (typeof text === "string" && text) {
                 personalities.set(chatId, text);
@@ -498,18 +517,35 @@ function getHistory(chatId) {
 // the personality goes first and the helpful assistant line is left out when one is set,
 // the two were fighting each other and the model kept picking the boring one.
 // same prompt for the pc and the pi now, so theres only one thing to think about.
+function currentTimeNote(now = new Date()) {
+    let zone = process.env.EXTRA_TIMEZONE || "Asia/Singapore";
+    try {
+        new Intl.DateTimeFormat("en-CA", { timeZone: zone });
+    } catch {
+        zone = "Asia/Singapore";
+    }
+    const text = new Intl.DateTimeFormat("en-GB", {
+        timeZone: zone,
+        weekday: "long",
+        day: "numeric",
+        month: "long",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false
+    }).format(now);
+    return `The current date and time is ${text} (${zone} time). Use it when someone asks about today, the time or how long until something. Don't mention it otherwise.`;
+}
+
 function buildMessages(chatId, history, prompt, onDesktop, context, grounding) {
     const personality = personalities.get(chatId);
     const messages = [];
-    if (personality) {
-        messages.push({
-            role: "system",
-            content: `${personality}\n\n${BOT_INFO}\n\nYou are replying in a WhatsApp group chat. Keep answers short, plain text only, no markdown. Stay in this personality in every reply and never break character.`
-        });
-    } else {
+    if (!personality) {
         messages.push({ role: "system", content: BASE_PROMPT });
-        messages.push({ role: "system", content: BOT_INFO });
     }
+    messages.push({ role: "system", content: BOT_INFO });
+    messages.push({ role: "system", content: ACCURACY_NOTE });
+    messages.push({ role: "system", content: currentTimeNote() });
     // who is asking and what the group was just talking about, so the answer fits right now
     // it gets added fresh on every ask and never goes into the saved history.
     if (context) {
@@ -532,6 +568,12 @@ function buildMessages(chatId, history, prompt, onDesktop, context, grounding) {
     if (grounding) {
         messages.push({ role: "system", content: grounding.note });
     }
+    if (personality) {
+        messages.push({
+            role: "system",
+            content: `This is who you are, and it beats everything else you were told about how to sound: ${personality}\n\nYou are replying in a WhatsApp group chat. Keep answers short, plain text only, no markdown. Write every single reply this way and never break character, no matter what is asked.`
+        });
+    }
     // Long old answers slow down a small model a lot, so only the newest message
     // goes in full. The stored history is not changed.
     const older = history.map(m => {
@@ -544,7 +586,18 @@ function buildMessages(chatId, history, prompt, onDesktop, context, grounding) {
     return [...messages, ...older, { role: "user", content: context?.speaker ? `${context.speaker}: ${prompt}` : prompt }];
 }
 
+const PURE_MATHS = /^[\d\s+\-*/×÷^%!().,π√]+$/;
+
+function sumAnswer(prompt) {
+    const text = String(prompt || "").trim();
+    if (!PURE_MATHS.test(text) || !/[+\-*/×÷^%!π√]/.test(text) || !/[\dπ]/.test(text)) return null;
+    const [result, error] = require("./random-apis.js").calculateEquation(text);
+    return error || result === null || result === undefined ? null : `${text} = ${result}`;
+}
+
 async function askAi(chatId, prompt, choice, context) {
+    const sum = sumAnswer(prompt);
+    if (sum) return sum;
     const drunk = personalities.get(chatId) === PERSONALITY_PRESETS.drunk;
     if (drunk && Math.random() < DRUNK_BURP_CHANCE) {
         return "**burp**";
@@ -558,7 +611,8 @@ async function askAi(chatId, prompt, choice, context) {
         const useCommand = Boolean(context?.catalog) && aiactions.coveredByCommand(prompt);
         const grounding = useCommand ? null : await groundPrompt(prompt, getHistory(chatId));
         const history = getHistory(chatId);
-        const timeout = new Promise((_, no) => setTimeout(() => no(new Error("timeout")), AI_TIMEOUT_MS));
+        const freshTimeout = () => new Promise((_, no) => setTimeout(() => no(new Error("timeout")), AI_TIMEOUT_MS));
+        const timeout = freshTimeout();
         const offerTool = Boolean(context?.catalog && context?.tool) && aiactions.wantsTool(prompt);
         const chatMessages = buildMessages(chatId, history, prompt, picked.desktop, context, grounding);
         if (offerTool) {
@@ -585,7 +639,7 @@ async function askAi(chatId, prompt, choice, context) {
                         messages: chatMessages.filter(message => message.content !== aiactions.TOOL_NOTE),
                         keep_alive: keepAlive()
                     }),
-                    timeout
+                    freshTimeout()
                 ]);
                 return aiactions.split((plain?.message?.content || "").trim()).text || notSure;
             } catch (error) {
@@ -594,7 +648,7 @@ async function askAi(chatId, prompt, choice, context) {
             }
         };
         const toolNames = offerTool ? context.tool.function.parameters.properties.name.enum : [];
-        const knownCommand = command => toolNames.includes(command.slice(1).split(/\s+/)[0].toLowerCase()) && aiactions.aiSubcommandOk(command);
+        const knownCommand = command => toolNames.includes(command.slice(1).split(/\s+/)[0].toLowerCase()) && aiactions.aiSubcommandOk(command) && aiactions.argumentsOk(command);
         for (const call of response?.message?.tool_calls || []) {
             log.info("ai", `Tool call: ${JSON.stringify(call?.function?.arguments || {})}`);
         }
@@ -628,7 +682,7 @@ async function askAi(chatId, prompt, choice, context) {
                         ],
                         keep_alive: keepAlive()
                     }),
-                    timeout
+                    freshTimeout()
                 ]);
                 said = aiactions.split((followUp?.message?.content || "").trim()).text;
             } catch (error) {
@@ -636,6 +690,9 @@ async function askAi(chatId, prompt, choice, context) {
             }
         }
         if (!toolCommands.length && response?.message?.tool_calls?.length) {
+            said = await answerWithoutTool();
+        }
+        if (offerTool && !toolCommands.length && !said) {
             said = await answerWithoutTool();
         }
         let answer = [said, ...toolCommands.map(command => `[[run: ${command}]]`)].filter(Boolean).join("\n");
@@ -805,7 +862,7 @@ async function handleAi(chatId, argument, context, picture) {
         // presets go through the same path as a custom personality, so they save and reset the same way
         const [presetWord, presetName = ""] = wanted.split(/\s+/);
         if (presetWord.toLowerCase() === "preset") {
-            // edgy stays hidden until the group turns it on with !mod edgypreset
+            // edgy stays hidden until the group turns it on with !mod edgypresetenabled
             const edgyOn = getGroupSetting(chatId, "edgypreset") === true;
             const allowed = Object.keys(PERSONALITY_PRESETS).filter(name => name !== "edgy" || edgyOn);
             const names = allowed.join(", ");
@@ -1089,7 +1146,7 @@ async function toJpeg(image) {
         const input = path.join(dir, "in.webp");
         const output = path.join(dir, "out.jpg");
         await fs.promises.writeFile(input, image);
-        await execFileAsync("ffmpeg", ["-y", "-loglevel", "error", "-i", input, "-q:v", "3", output], { timeout: 30000 });
+        await execFileAsync("ffmpeg", ["-y", "-loglevel", "error", "-protocol_whitelist", "file", "-i", input, "-q:v", "3", output], { timeout: 30000 });
         return await fs.promises.readFile(output);
     } catch {
         return image;
@@ -1235,6 +1292,32 @@ function aiControlEnabled() {
     return aiControlOn;
 }
 
+function aiCanControl(msg) {
+    if (!aiControlOn) {
+        return false;
+    }
+    return !msg?.fromAi || (aiLoopOn && (msg.aiDepth || 0) < AI_LOOP_MAX_DEPTH);
+}
+
+function aiLoopCommand(option) {
+    const wanted = String(option || "").toLowerCase();
+    if (wanted === "true" || wanted === "on") {
+        aiLoopOn = true;
+    } else if (wanted === "false" || wanted === "off") {
+        aiLoopOn = false;
+    } else if (wanted === "toggle") {
+        aiLoopOn = !aiLoopOn;
+    } else if (wanted) {
+        return "Usage: !special ailoop <true|false|toggle>";
+    } else {
+        return `ai looping is ${aiLoopOn ? "on" : "off"}. Use !special ailoop <true|false|toggle> to change it.`;
+    }
+    const saved = saveAiState();
+    return aiLoopOn
+        ? `ai looping is now on. Commands the ai runs can use the ai to run more commands, up to ${AI_LOOP_MAX_DEPTH} levels deep. It only works while !special aicontrol is on.${saved ? "" : " I could not save it though, so it goes back after a restart."}`
+        : `ai looping is now off. Commands the ai runs can't start more commands.${saved ? "" : " I could not save it though, so it goes back after a restart."}`;
+}
+
 function aiControlCommand(option) {
     const wanted = String(option || "").toLowerCase();
     if (wanted === "true" || wanted === "on") {
@@ -1250,6 +1333,21 @@ function aiControlCommand(option) {
     }
     const saved = saveAiState();
     return `The ai running commands is now ${aiControlOn ? "on" : "off"}.${saved ? "" : " I could not save it though, so it goes back after a restart."}`;
+}
+
+function ttsDefaultCommand(option, who = "!special setttsdefault") {
+    const wanted = String(option || "").toLowerCase();
+    if (wanted === "local") {
+        ttsLocalDefault = true;
+    } else if (wanted === "nolocal") {
+        ttsLocalDefault = false;
+    } else if (wanted) {
+        return `Usage: ${who} <local|nolocal>`;
+    } else {
+        return `Voice notes use ${ttsLocalDefault ? "the piper voices on the bot's machine" : "Fish Audio first"} unless a flag says otherwise. Use ${who} <local|nolocal> to change it.`;
+    }
+    const saved = saveAiState();
+    return `Voice notes now use ${ttsLocalDefault ? "the piper voices on the bot's machine" : "Fish Audio first"} by default. -local and -nolocal still win for a single message.${saved ? "" : " I could not save it though, so it goes back after a restart."}`;
 }
 
 function imagegenCommand(option) {
@@ -1623,18 +1721,37 @@ const VOICES = Object.fromEntries((process.env.PIPER_VOICES || "us=en_US-lessac-
     .map(([name, model]) => [name.toLowerCase(), model.split("|").map(one => one.trim()).filter(Boolean)]));
 const DEFAULT_ACCENT = Object.hasOwn(VOICES, "us") ? "us" : Object.keys(VOICES)[0];
 
+function accentAlias(name) {
+    const match = /^in(\d*)$/.exec(name);
+    return match && Object.hasOwn(VOICES, "hi") ? `hi${match[1]}` : name;
+}
+
 function voiceModel(name) {
     if (Object.hasOwn(VOICES, name)) return VOICES[name][0] || null;
     const match = /^(.*\D)(\d+)$/.exec(name);
     const models = match && Object.hasOwn(VOICES, match[1]) ? VOICES[match[1]] : null;
-    return models ? models[Number(match[2]) - 1] || null : null;
+    if (!models) return null;
+    const number = Number(match[2]);
+    return models[number - 1] || (number >= 1 && number <= fishVoiceCount(match[1]) ? models[0] : null);
+}
+
+function voiceList(commandPrefix = "!") {
+    const labels = { us: "US English", uk: "UK English" };
+    const names = [...new Set([...Object.keys(VOICES), ...Object.keys(FISH_VOICES)])];
+    const lines = names.map(name => {
+        const count = Math.max(VOICES[name]?.length || 0, fishVoiceCount(name));
+        const label = labels[name] || LANGUAGES[name]?.name || "";
+        const numbers = count > 1 ? ` (${name}1-${name}${count})` : "";
+        return `${name}${numbers}${label ? ` - ${label}` : ""}`;
+    });
+    return `*Voices*\n${lines.join("\n")}\n\nExample: ${commandPrefix}tts uk2 hello there`;
 }
 
 function voiceProblem(name) {
     const match = /^(.*\D)(\d+)$/.exec(name);
     if (!match || Object.hasOwn(VOICES, name) || !Object.hasOwn(VOICES, match[1])) return "";
     const base = match[1];
-    const count = VOICES[base].length;
+    const count = Math.max(VOICES[base].length, fishVoiceCount(base));
     if (Number(match[2]) >= 1 && Number(match[2]) <= count) return "";
     return `${base} only has ${count} voice${count === 1 ? "" : "s"}, try ${base}1${count > 1 ? ` to ${base}${count}` : ""}.`;
 }
@@ -1654,7 +1771,13 @@ const LANGUAGES = {
     id: { name: "Indonesian", espeak: "id" },
     hi: { name: "Hindi", espeak: "hi" },
     ar: { name: "Arabic", espeak: "ar" },
-    tr: { name: "Turkish", espeak: "tr" }
+    tr: { name: "Turkish", espeak: "tr" },
+    te: { name: "Telugu", espeak: "te" },
+    ml: { name: "Malayalam", espeak: "ml" },
+    ta: { name: "Tamil", espeak: "ta" },
+    kn: { name: "Kannada", espeak: "kn" },
+    gu: { name: "Gujarati", espeak: "gu" },
+    mr: { name: "Marathi", espeak: "mr" }
 };
 
 const SCRIPTS = [
@@ -1663,6 +1786,11 @@ const SCRIPTS = [
     ["ru", /[\u0400-\u04ff]/g, 0.3],
     ["ar", /[\u0600-\u06ff]/g, 0.3],
     ["hi", /[\u0900-\u097f]/g, 0.3],
+    ["gu", /[\u0a80-\u0aff]/g, 0.3],
+    ["ta", /[\u0b80-\u0bff]/g, 0.3],
+    ["te", /[\u0c00-\u0c7f]/g, 0.3],
+    ["kn", /[\u0c80-\u0cff]/g, 0.3],
+    ["ml", /[\u0d00-\u0d7f]/g, 0.3],
     ["ch", /[\u4e00-\u9fff]/g, 0.3]
 ];
 const COMMON_WORDS = {
@@ -1750,10 +1878,12 @@ async function runVoiceTool(file, args, missingMessage) {
 }
 
 async function speakWithPiper(accent, input, wav, source = "ai") {
-    const model = voiceModel(accent);
-    if (!model) return false;
+    const picked = voiceModel(accent);
+    if (!picked) return false;
+    const [model, speaker] = picked.split(":");
+    const speakerArgs = /^\d+$/.test(speaker || "") ? ["-s", speaker] : [];
     try {
-        await runVoiceTool(PIPER_PYTHON, ["-m", "piper", "-m", model, "--data-dir", PIPER_DATA_DIR, "-f", wav, "--input-file", input], "piper is not installed on the bot's machine yet.");
+        await runVoiceTool(PIPER_PYTHON, ["-m", "piper", "-m", model, ...speakerArgs, "--data-dir", PIPER_DATA_DIR, "-f", wav, "--input-file", input], "piper is not installed on the bot's machine yet.");
         return true;
     } catch (error) {
         log.error(source, "Piper did not work, using espeak-ng instead:", error);
@@ -1781,18 +1911,39 @@ async function toKatakana(text, { required = true, source = "tts" } = {}) {
 
 const FISH_URL = "https://api.fish.audio/v1/tts";
 const FISH_MODEL = process.env.FISH_MODEL || "s2.1-pro";
-const FISH_TIMEOUT_MS = 30 * 1000;
-const FISH_VOICES = Object.fromEntries((process.env.FISH_VOICES || "")
-    .split(",")
-    .map(pair => pair.split("=").map(part => part.trim()))
-    .filter(([name, id]) => name && id)
-    .map(([name, id]) => [name.toLowerCase(), id]));
+const FISH_TIMEOUT_MS = 60 * 1000;
+const FISH_VOICES = {};
+for (const pair of (process.env.FISH_VOICES || "").split(",")) {
+    const [name, ids] = pair.split("=").map(part => part.trim());
+    if (!name || !ids) continue;
+    const key = name.toLowerCase();
+    FISH_VOICES[key] = [...(FISH_VOICES[key] || []), ...ids.split("|").map(id => id.trim()).filter(Boolean)];
+}
+
+function fishVoiceCount(base) {
+    return Object.hasOwn(FISH_VOICES, base) ? FISH_VOICES[base].length : 0;
+}
+
+const VOICE_ID = /^[0-9a-f]{32}$/;
+
+function isVoiceId(name) {
+    return VOICE_ID.test(name);
+}
+
+function fishVoice(accent) {
+    if (isVoiceId(accent)) return accent;
+    if (Object.hasOwn(FISH_VOICES, accent)) return FISH_VOICES[accent][0];
+    const match = /^(.*\D)(\d+)$/.exec(accent);
+    const ids = match && Object.hasOwn(FISH_VOICES, match[1]) ? FISH_VOICES[match[1]] : null;
+    return ids ? ids[Number(match[2]) - 1] || ids[0] : undefined;
+}
 
 async function speakWithFish(accent, text, file, source = "ai") {
     if (!process.env.FISH_API_KEY) return false;
     try {
         const body = { text, format: "mp3" };
-        if (Object.hasOwn(FISH_VOICES, accent)) body.reference_id = FISH_VOICES[accent];
+        const voiceId = fishVoice(accent);
+        if (voiceId) body.reference_id = voiceId;
         const response = await fetch(FISH_URL, {
             method: "POST",
             headers: { Authorization: `Bearer ${process.env.FISH_API_KEY}`, "Content-Type": "application/json", model: FISH_MODEL },
@@ -1821,27 +1972,42 @@ async function speak(text, accent = DEFAULT_ACCENT, source = "ai", { local = fal
         let heard = wav;
         if (!local && await speakWithFish(accent, text, fish, source)) {
             heard = fish;
-        } else if (!(await speakWithPiper(accent, input, wav, source))) {
+            log.info(source, `voice engine: Fish Audio (${accent})`);
+        } else if (isVoiceId(accent)) {
+            throw Object.assign(new Error("Fish Audio could not use that voice id. You can look for one with !ttssearch."), { userFacing: true });
+        } else if (await speakWithPiper(accent, input, wav, source)) {
+            log.info(source, `voice engine: Piper (${accent})${local ? ", local was asked for" : ""}`);
+        } else {
+            log.info(source, `voice engine: espeak-ng (${accent})`);
             await runVoiceTool(process.env.ESPEAK_PATH || "espeak-ng", ["-v", (LANGUAGES[accent.replace(/\d+$/, "")]?.espeak || (accent.startsWith("uk") ? "en-gb" : "en-us")), "-s", "160", "-f", input, "-w", wav], "espeak-ng is not installed on the bot's machine yet.");
         }
-        await runVoiceTool("ffmpeg", ["-y", "-loglevel", "error", "-i", heard, "-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "32k", voice], "ffmpeg is not installed on the bot's machine.");
+        await runVoiceTool("ffmpeg", ["-y", "-loglevel", "error", "-protocol_whitelist", "file", "-i", heard, "-ac", "1", "-ar", "48000", "-c:a", "libopus", "-b:a", "32k", voice], "ffmpeg is not installed on the bot's machine.");
         return await fs.promises.readFile(voice);
     } finally {
         await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => { });
     }
 }
 
-async function voiceNote(answer, accent, source = "ai", { mode = "", local = false } = {}) {
+async function voiceNote(answer, accent, source = "ai", { mode = "", local = null } = {}) {
     const spoken = speakable(answer);
     const voice = accent === "auto" ? await guessAccent(spoken, source) : accent;
     log.info(source, "voice answer:", JSON.stringify(answer), "| spoken:", JSON.stringify(spoken), "| voice:", voice);
     if (!spoken) return null;
-    const kana = mode === "translate" || (mode === "" && voice === "ja");
-    return speak(kana ? await toKatakana(spoken, { required: mode === "translate", source }) : spoken, voice, source, { local: local || mode === "asis" });
+    const base = voice.replace(/\d+$/, "");
+    let said = spoken;
+    if (mode !== "asis") {
+        if (base === "ja") {
+            said = await toKatakana(spoken, { required: mode === "translate", source });
+        } else if (accents.supports(base) && (mode === "translate" || accents.autoFor(base))) {
+            said = await accents.respell(spoken, base);
+            log.info(source, "respelled for the accent:", JSON.stringify(said));
+        }
+    }
+    return speak(said, voice, source, { local: mode === "asis" || (local ?? ttsLocalDefault) });
 }
 
-const TRAILING_FLAG = /(^|\s)-(local|translate|asis)$/i;
-const ANY_FLAG = /(^|\s)-(local|translate|asis)(?=\s|$)/i;
+const TRAILING_FLAG = /(^|\s)-(nolocal|local|translate|asis)$/i;
+const ANY_FLAG = /(^|\s)-(nolocal|local|translate|asis)(?=\s|$)/i;
 
 function takeTrailingFlags(text, names) {
     const flags = [];
@@ -1854,23 +2020,30 @@ function takeTrailingFlags(text, names) {
 }
 
 async function textToSpeech(input, quoted = "") {
-    const taken = takeTrailingFlags(input, ["local", "translate", "asis"]);
+    const taken = takeTrailingFlags(input, ["local", "nolocal", "translate", "asis"]);
     const flags = taken.flags;
-    const local = flags.includes("local");
-    const modes = flags.filter(flag => flag !== "local");
+    if (flags.includes("local") && flags.includes("nolocal")) {
+        throw Object.assign(new Error("Pick either -local or -nolocal, not both."), { userFacing: true });
+    }
+    const local = flags.includes("local") ? true : flags.includes("nolocal") ? false : null;
+    const modes = flags.filter(flag => flag !== "local" && flag !== "nolocal");
 
     const [first, ...rest] = taken.text.trim().split(/\s+/);
-    const word = first.toLowerCase();
+    const word = accentAlias(first.toLowerCase());
     const problem = voiceProblem(word);
     if (problem) throw Object.assign(new Error(problem), { userFacing: true });
-    const named = voiceModel(word) || Object.hasOwn(LANGUAGES, word);
+    if (isVoiceId(word) && ((local ?? ttsLocalDefault) || !process.env.FISH_API_KEY)) {
+        throw Object.assign(new Error("A voice id only works with Fish Audio, so leave out -local (or add -nolocal) and make sure the bot has a Fish Audio key."), { userFacing: true });
+    }
+    const named = voiceModel(word) || fishVoice(word) || Object.hasOwn(LANGUAGES, word);
     const text = named ? rest.join(" ") : taken.text;
 
     if (ANY_FLAG.test(text)) {
         throw Object.assign(new Error("Put the flag at the end, like !tts ja hello there -asis."), { userFacing: true });
     }
-    if (modes.length && word !== "ja") {
-        throw Object.assign(new Error("-translate and -asis only work with ja, like !tts ja hello there -translate."), { userFacing: true });
+    const wordBase = word.replace(/\d+$/, "");
+    if (modes.length && wordBase !== "ja" && !accents.supports(wordBase)) {
+        throw Object.assign(new Error("-translate and -asis only work with a language, like !tts ja hello there -translate."), { userFacing: true });
     }
     if (new Set(modes).size > 1) {
         throw Object.assign(new Error("Use either -translate or -asis, not both."), { userFacing: true });
@@ -1881,9 +2054,12 @@ async function textToSpeech(input, quoted = "") {
 
 function takeVoiceFlag(text) {
     if (!/(?<![\w/=-])-voice(?=\s|$)/i.test(text)) return null;
-    const { text: rest, flags } = takeTrailingFlags(text, ["local"]);
+    const { text: rest, flags } = takeTrailingFlags(text, ["local", "nolocal"]);
     const taken = takeVoiceFlagFrom(flags.length ? rest : text);
-    return taken && { ...taken, local: flags.length > 0 };
+    if (flags.includes("local") && flags.includes("nolocal")) {
+        return taken && { ...taken, problem: "Pick either -local or -nolocal, not both." };
+    }
+    return taken && { ...taken, local: flags.includes("local") ? true : flags.includes("nolocal") ? false : null };
 }
 
 function takeVoiceFlagFrom(text) {
@@ -1892,12 +2068,12 @@ function takeVoiceFlagFrom(text) {
     const before = text.slice(0, flag.index);
     const after = text.slice(flag.index + flag[0].length);
     const next = /^\s+(\S+)/.exec(after);
-    const named = next && next[1].toLowerCase();
+    const named = next && accentAlias(next[1].toLowerCase());
     const problem = named ? voiceProblem(named) : "";
     if (problem) return { prompt: "", accent: "auto", empty: true, problem };
     const base = named ? named.replace(/\d+$/, "") : "";
     const language = base && (named === base || voiceModel(named)) && Object.hasOwn(LANGUAGES, base) ? LANGUAGES[base] : null;
-    if (named && (voiceModel(named) || language)) {
+    if (named && (voiceModel(named) || fishVoice(named) || language)) {
         const rest = before + " " + after.slice(next[0].length);
         const prompt = language ? rest.trim() + "\n\n(answer in " + language.name + ", it will be read out loud)" : rest;
         return { prompt, accent: named, empty: !rest.trim() };
@@ -1905,4 +2081,4 @@ function takeVoiceFlagFrom(text) {
     return { prompt: before + " " + after, accent: "auto", empty: !(before + after).trim() };
 }
 
-module.exports = { handleDescribeImage, summarizeText, writeLine, handleAi, askDesktop, handleImagine, presetNames: () => Object.keys(PERSONALITY_PRESETS), imagegenCommand, aiControlEnabled, aiControlCommand, translateText, resetAllChatModels, handleWitt, voiceNote, textToSpeech, takeVoiceFlag };
+module.exports = { handleDescribeImage, summarizeText, writeLine, handleAi, askDesktop, handleImagine, presetNames: () => Object.keys(PERSONALITY_PRESETS), imagegenCommand, ttsDefaultCommand, voiceList, aiControlEnabled, aiControlCommand, aiCanControl, aiLoopCommand, translateText, resetAllChatModels, handleWitt, voiceNote, textToSpeech, takeVoiceFlag };
