@@ -13,8 +13,9 @@
     "migrate": "node --env-file=.env storage/migrate.js"
   },
   "dependencies": {
-    "baileys": "^7.0.0-rc14",
+    "baileys": "7.0.1",
     "chess.js": "^1.4.0",
+    "cmu-pronouncing-dictionary": "^3.0.0",
     "fontkit": "^2.0.4",
     "googleapis": "^174.0.1",
     "js-yaml": "^5.5.0",
