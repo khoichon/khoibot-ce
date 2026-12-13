@@ -95,7 +95,7 @@ test('already on: nothing is rolled', async () => {
   const sock = fakeSock();
   assert.strictEqual(egg.attempt(sock, msg, who).enable, false);
   await flush();
-  assert.strictEqual(sock.sent[0].text, 'helpmenutoggle is already true');
+  assert.strictEqual(sock.sent[0].text, 'helpmenuenabled is already true');
   assert.strictEqual(settings['g@g.us'].helpmenutries, 0);
 });
 
@@ -107,7 +107,7 @@ test('pity: the 50th try works and the count resets', async t => {
   assert.strictEqual(egg.attempt(sock, msg, who).enable, true);
   await flush();
   assert.strictEqual(settings['g@g.us'].helpmenutries, 0);
-  assert.ok(sock.sent[0].text.endsWith('helpmenutoggle set to true'));
+  assert.ok(sock.sent[0].text.endsWith('helpmenuenabled set to true'));
   t.mock.timers.tick(3000);
   await flush();
   assert.strictEqual(sock.sent.length, 2);
@@ -120,7 +120,7 @@ test('a lucky roll wins', async t => {
   const sock = fakeSock();
   assert.strictEqual(egg.attempt(sock, msg, who).enable, true);
   await flush();
-  assert.ok(sock.sent[0].text.endsWith('helpmenutoggle set to true'));
+  assert.ok(sock.sent[0].text.endsWith('helpmenuenabled set to true'));
 });
 
 test('streak taunts show up at 5 tries', async t => {
@@ -172,7 +172,7 @@ test('a real win cancels the long follow-up from an earlier fake success', async
   egg.setRandom(() => 0.005);
   egg.attempt(sock, msg, who);
   await flush();
-  assert.strictEqual(sock.sent[0].text, 'helpmenutoggle set to true');
+  assert.strictEqual(sock.sent[0].text, 'helpmenuenabled set to true');
   assert.strictEqual(egg.attempt(sock, msg, { ...who, senderJid: 'other@s.whatsapp.net' }).enable, true);
   await flush();
   t.mock.timers.tick(100000);

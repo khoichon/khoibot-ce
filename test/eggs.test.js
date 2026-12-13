@@ -256,7 +256,7 @@ test("staff only lines need a trusted user or admin, and the helpmenu command is
     setup(0);
     const other = fakeSock();
     msg = fakeMsg();
-    await eggs.before(other, msg, ctx("!mod helpmenutoggle true", { trusted: true }));
+    await eggs.before(other, msg, ctx("!mod helpmenuenabled true", { trusted: true }));
     await eggs.finish(other, msg);
     assert.deepEqual(other.sent, []);
 });
@@ -512,7 +512,7 @@ test("turning easter eggs off silences everything", async () => {
     const result = helpmenuegg.attempt(sock, fakeMsg(), { chatId: GROUP, senderJid: "a@s.whatsapp.net", trusted: true, groupAdmin: false });
     await wait();
     assert.deepEqual(result, { enable: true });
-    assert.equal(sock.sent[sock.sent.length - 1], "helpmenutoggle set to true");
+    assert.equal(sock.sent[sock.sent.length - 1], "helpmenuenabled set to true");
 });
 
 test("with easter eggs on, the self lines and untrust lines are the funny ones", () => {
@@ -597,6 +597,7 @@ test("promote and demote refusals", () => {
     assert.equal(eggs.adminRefusal("demote", GROUP, ["someone@s.whatsapp.net"], []), null);
     assert.equal(eggs.adminRefusal("promote", GROUP, ["77@lid", "77@s.whatsapp.net"], ["77"]), data.SELF.promoteself);
     assert.equal(eggs.adminRefusal("promote", GROUP, ["88@lid"], ["77"]), null);
+    assert.equal(eggs.adminRefusal("promote", GROUP, ["owner@s.whatsapp.net"], ["owner"]), null);
     assert.equal(eggs.adminRefusal("promote", GROUP, ["owner@s.whatsapp.net"], []), null);
     eggs.reset();
     store.set(`${GROUP}:eastereggs`, false);
