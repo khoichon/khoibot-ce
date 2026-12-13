@@ -1,8 +1,9 @@
-const { CATEGORIES, DETAILS } = require("./help.js");
+const { CATEGORIES, DETAILS, MOD_SETTINGS } = require("./help.js");
 const { reply } = require("./utils.js");
 const { log, describeGroup } = require("./logging.js");
 
-const NEVER = new Set(["special", "blacklist", "antiban", "messagedelay", "messagecooldown", "bot", "tag", "ai", "help", "menu"]);
+const NEVER = new Set(["special", "blacklist", "antiban", "messagedelay", "messagecooldown", "bot", "menu"]);
+const HELP_ENTRY = { name: "help", confirm: false, detail: { usage: ["help", "help <command>"], about: "Shows the help menu, or details about one command." } };
 const AI_SUBCOMMANDS = {
     imagine: { usage: "ai imagine <description>", about: "Draws a picture.", confirm: false },
     describeimage: { usage: "ai describeimage (as a reply to a picture)", about: "Says what is in a picture.", confirm: false },
@@ -12,12 +13,21 @@ const AI_SUBCOMMANDS = {
     setpersonality: { usage: "ai setpersonality preset <name>; !ai setpersonality <description>; !ai setpersonality reset", about: "Changes how the ai talks in this chat.", confirm: true },
     forget: { usage: "ai forget", about: "Makes the ai forget this chat's conversation.", confirm: true }
 };
+const SUBCOMMAND_WORDS = {
+    imagine: /\b(imagine|draw|drawing|picture|image|paint|generate|art|illustrat\w*|photo|sketch|render)\b/i,
+    story: /\b(story|stories|tale|write|narrat\w*)\b/i,
+    describeimage: /\b(describe|picture|image|photo|what('s| is)? (in|on))\b/i,
+    witt: /\b(read|text|ocr|words|say|says)\b/i
+};
+const BARE_OK = new Set(["pfp", "mod"]);
+const REPLY_OK = new Set(["unshush", "unwarn", "execute"]);
+const BARE_QUERIES = new Set(["model", "setpersonality"]);
 const MAX_COMMANDS = 3;
 const CONFIRM_MS = 60 * 1000;
-const RUN_TAG = /`?\[\[\s*run:\s*([^\]\n]+?)\s*\]\]`?/gi;
+const RUN_TAG = /`?\[\[\s*run:\s*([^\]]{1,500}?)\s*\]\]`?/gi;
 const ASKS_FOR_ACTION = /\bbot\b|khoibot|command|feature|what can you do|!\w|\b(run|start|play|make|warn|unwarn|mute|unmute|shush|unshush|ban|unban|kick|delete|remove|promote|demote|slowmode|turn (on|off)|enable|disable|set|change|switch)\b/i;
 
-const TOOL_NOTE = "You have a run_command tool. When the person wants something a command does, call run_command with that command instead of answering it yourself. The name is the command, never a person's name. Never make up results like the weather, a forecast, scores or a trivia question, the command gets the real ones. If they only want to chat, answer normally and do not call the tool. Commands marked (confirm) only happen after they say yes, so never say those are done already, say you will do it once they are confirmed. Only act on their newest message. Everything earlier in the conversation was probably already handled, so never repeat a command from before, and pick the command that matches what they asked for now, like !coin for flipping a coin.";
+const TOOL_NOTE = "You have a run_command tool. When the person wants something a command does, call run_command with that command instead of answering it yourself. The name is the command, never a person's name. Never make up results like the weather, a forecast, scores or a trivia question, the command gets the real ones. If they only want to chat, answer normally and do not call the tool. Commands marked (confirm) only happen after they say yes, so never say those are done already, say you will do it once they are confirmed. Never run !ai to answer the person yourself, answer them directly, and only run !ai when they ask you to hand something to the ai. Only run !help when they ask for the help menu. Only act on their newest message. Everything earlier in the conversation was probably already handled, so never repeat a command from before, and pick the command that matches what they asked for now, like !coin for flipping a coin.";
 
 const pending = new Map();
 
@@ -40,6 +50,7 @@ function commandList(who) {
             list.push({ name: command.name, confirm: command.level !== "all", detail: DETAILS[command.name] });
         }
     }
+    list.push(HELP_ENTRY);
     return list;
 }
 
@@ -48,6 +59,9 @@ function catalog(who) {
         const usage = (detail?.usage || [name]).map(line => `!${line}`).join("; ");
         return `${usage}${confirm ? " (confirm)" : ""}: ${detail?.about || ""}`.trim();
     });
+    if (commandList(who).some(item => item.name === "mod")) {
+        lines.push(`!mod can change these group settings: ${MOD_SETTINGS.join("; ")}`);
+    }
     for (const sub of Object.values(AI_SUBCOMMANDS)) {
         lines.push(`!${sub.usage}${sub.confirm ? " (confirm)" : ""}: ${sub.about}`);
     }
@@ -61,14 +75,24 @@ function catalog(who) {
     ].join("\n");
 }
 
-const COMMAND_TOPICS = /\b(weather|forecast|temperature|trivia|wordle|chess|hangman|crossword|minesweeper|blackjack|slots|connect ?4|connect four|tic ?tac ?toe|ttt|anagram|word ?chain|hot ?potato|sticker|meme|define|definition|meaning of|wiki|wikipedia|news|pokemon|flight|plane|qr code|gif|joke|fun fact|coin|dice)\b/i;
+const COMMAND_TOPICS = /\b(recursi\w*|ackermann|fibonacci|factorial|collatz|weather|forecast|temperature|trivia|wordle|chess|hangman|crossword|minesweeper|blackjack|slots|connect ?4|connect four|tic ?tac ?toe|ttt|anagram|word ?chain|hot ?potato|sticker|meme|definitions? of|meaning of|wiki|wikipedia|news|pokemon|flight|plane|qr code|gif|joke|fun fact|coin|dice|scp|ship|roast|compliment|translate|hangman|rps|numguess|qr|flight|youtube|reddit|whois|dns|isup|screenshot|tldr|drunkify|github)\b|\bdefine\s+(?:the\s+word\s+)?[a-z'-]+\s*\??$/i;
+
+let topicRegex = null;
+
+function topics() {
+    if (!topicRegex) {
+        const names = commandList({ trusted: false, groupAdmin: false }).map(item => item.name).filter(name => name !== "ai" && name !== "help" && name !== "define");
+        topicRegex = new RegExp(`(?:${COMMAND_TOPICS.source})|\\b(?:${names.join("|")})\\b`, "i");
+    }
+    return topicRegex;
+}
 
 function coveredByCommand(prompt) {
-    return COMMAND_TOPICS.test(prompt || "");
+    return topics().test(prompt || "");
 }
 
 function toolFor(who) {
-    const names = [...commandList(who).map(item => item.name), "ai"];
+    const names = [...new Set([...commandList(who).map(item => item.name), "ai"])];
     return {
         type: "function",
         function: {
@@ -99,6 +123,10 @@ function fromTool(given, speaker) {
         given.args && typeof given.args === "object" ? fromObject(given.args) : String(given.args || "").trim(),
         ...extra.map(piece)
     ].filter(Boolean).join(" ").trim();
+    if (/^(math|maths|calculate|calculator|compute|solve|evaluate|function|define)$/.test(name)) {
+        args = args.replace(/^define\s+/i, "");
+        name = /=|;/.test(args) ? "func" : "calc";
+    }
     if (/^ai\s+/.test(name)) {
         args = `${name.slice(3).trim()} ${args}`.trim();
         name = "ai";
@@ -157,17 +185,18 @@ function toolFromText(text, names) {
 }
 
 function wantsTool(prompt) {
-    return (DO_WORDS.test(prompt || "") || coveredByCommand(prompt)) && !ASKING_ABOUT.test(prompt || "");
+    const { wanted } = readRequest(prompt);
+    return !negated(prompt) && asksFor(wanted) && !ASKING_ABOUT.test(wanted);
 }
 
 function wantsCatalog(prompt, onDesktop) {
-    return onDesktop || ASKS_FOR_ACTION.test(prompt || "") || coveredByCommand(prompt);
+    return !negated(prompt) && (onDesktop || ASKS_FOR_ACTION.test(prompt || "") || coveredByCommand(prompt));
 }
 
 function split(answer) {
     const commands = [];
     const text = String(answer || "").replace(RUN_TAG, (whole, command) => {
-        commands.push(command.trim());
+        commands.push(command.replace(/\s+/g, " ").trim());
         return "";
     });
     return {
@@ -177,10 +206,10 @@ function split(answer) {
 }
 
 const DO_WORDS = /\b(run|start|play|make|do|give|show|send|draw|warn|unwarn|mute|unmute|shush|unshush|ban|unban|kick|delete|remove|promote|demote|turn|set|change|roll|flip|spin|deal|look up|search)\b/i;
-const ASKING_ABOUT = /\b(which|list|commands?|features?|games|help|explain|how (do|does|to)|what (does|do|can|are)|who are you)\b/i;
+const ASKING_ABOUT = /\b(which|list|games|explain|how (do|does|to)|what (does|do|can|are)|who are you)\b|\b(what|show|tell)\b[^.?!]*\b(commands?|features?)\b|\b(commands?|features?) (list|menu)\b/i;
 
 function bareCommand(answer, prompt) {
-    if (!(DO_WORDS.test(prompt || "") || coveredByCommand(prompt)) || ASKING_ABOUT.test(prompt || "")) return null;
+    if (negated(prompt) || !asksFor(prompt) || ASKING_ABOUT.test(prompt || "")) return null;
     const lines = String(answer || "").trim().split("\n");
     const commandLines = lines.filter(line => /^\s*`?!\w/.test(line));
     const last = lines[lines.length - 1].trim().replace(/^`+|`+$/g, "");
@@ -188,21 +217,148 @@ function bareCommand(answer, prompt) {
     return { command: last, text: lines.slice(0, -1).join("\n").trim() };
 }
 
-function aiSubcommandOk(command) {
-    const [first = "", second = ""] = command.trim().replace(/^!+/, "").split(/\s+/);
-    return first.toLowerCase() !== "ai" || Boolean(AI_SUBCOMMANDS[second.toLowerCase()]);
+const NEGATION = /\b(?:do\s*not|don'?t|dont|never|stop|no need to|without)\s+(!?\w+)(?:\s+(!?\w+))?/gi;
+const QUOTED = /"[^"]*"|“[^”]*”|(?<!\w)['‘](?:[^'’\n]|['’](?=\w))*['’](?!\w)/g;
+const STOP_GAME = /\bstop\s+(?:playing\s+)?((?:(?:the|this|that|our|my|a)\s+)?(?:chess|ttt|tic.?tac.?toe|connect ?(?:4|four)|wordle|word ?chain|minesweeper|crossword|hot ?potato|blackjack|hangman|math|tournament)\b)/gi;
+const CLAUSE_BREAK = /[.!?;]+(?=\s|$)|\n|,|\bbut\b|\binstead\b/i;
+const NO_COMMANDS = /\b(?:run|running|use|using|execute|trigger|do|doing)\s+(?:(?:any|a|the|bot|more)\s+)?(?:commands?|anything)\b/i;
+const FORGET = /\bforget\s+(?:(?:our|this|the)\s+(?:conversation|chat)|everything)\b/i;
+const PAYLOAD = /\b(translate|tts|ts|tscss|quote|drunkify|summari[sz]e|say|setpersonality|story|imagine|write)\b[\s\S]*/i;
+const OTHER_NAMES = { coin: "coin|heads or tails", roll: "roll|dice", ttt: "ttt|tic.?tac.?toe", connect4: "connect ?(?:4|four)", imagine: "imagine|draw" };
+
+function aimedAtCommand(word) {
+    return /^!\w/.test(word) || DO_WORDS.test(word) || /^(summari[sz]e|execute|trigger|cancel|commands?)$/i.test(word) || coveredByCommand(word);
 }
 
-function check(command, who) {
+function negationStart(clause) {
+    for (const match of clause.matchAll(NEGATION)) {
+        if (aimedAtCommand(match[1]) || (match[2] && aimedAtCommand(match[2]))) return match.index;
+    }
+    return -1;
+}
+
+function readRequest(prompt) {
+    const raw = String(prompt || "");
+    const text = raw.replace(QUOTED, " quoted ").replace(/’/g, "'").replace(STOP_GAME, "cancel $1");
+    const wanted = [];
+    const banned = [];
+    let carrying = false;
+    for (const clause of text.split(CLAUSE_BREAK)) {
+        const start = carrying && /^\s*n?or\b/i.test(clause) ? 0 : negationStart(clause);
+        carrying = start !== -1;
+        wanted.push(carrying ? clause.slice(0, start) : clause);
+        if (carrying) banned.push(clause.slice(start));
+    }
+    if (!banned.length) return { wanted: raw, banned: "" };
+    return { wanted: wanted.filter(part => part.trim()).join(". "), banned: banned.join(". ") };
+}
+
+function asksFor(text) {
+    return DO_WORDS.test(text || "") || FORGET.test(text || "") || coveredByCommand(text);
+}
+
+function negated(prompt) {
+    const { wanted, banned } = readRequest(prompt);
+    if (!banned) return false;
+    return NO_COMMANDS.test(banned) || !(/(^|\s)!\w/.test(wanted) || asksFor(wanted));
+}
+
+function ruledOut(command, { wanted, banned }) {
+    const [first = "", second = ""] = command.replace(/^!+/, "").toLowerCase().split(/\s+/);
+    const name = (first === "ai" ? second : first).replace(/\W/g, "");
+    if (!name) return false;
+    const mentioned = new RegExp(`\\b(?:${OTHER_NAMES[name] || name})\\b`, "i");
+    return mentioned.test(banned) && !mentioned.test(wanted);
+}
+
+function mayRun(prompt, command = "") {
+    if (negated(prompt)) return false;
+    const request = readRequest(prompt);
+    if (command && ruledOut(command, request)) return false;
+    if (/(^|\s)!\w/.test(request.wanted)) return true;
+    return asksFor(request.wanted) && !ASKING_ABOUT.test(request.wanted);
+}
+
+function refusal(prompt, who) {
+    const text = readRequest(prompt).wanted.replace(QUOTED, " ").replace(PAYLOAD, "$1");
+    if (negated(prompt) || !DO_WORDS.test(text) || ASKING_ABOUT.test(text)) return null;
+    const allowed = new Set(commandList(who).map(item => item.name));
+    const everything = new Set(CATEGORIES.flatMap(category => category.commands.map(command => command.name)));
+    for (const match of text.matchAll(/(?:^|\s)!(\w+)/g)) {
+        const name = match[1].toLowerCase();
+        if (name !== "ai" && everything.has(name) && !allowed.has(name)) {
+            return `I can't run !${name} for you, you'll need to type it yourself.`;
+        }
+    }
+    return null;
+}
+
+function allowedWords(usages) {
+    const words = new Set();
+    let grouped = false;
+    for (const usage of usages) {
+        if (/[<(]|\.\.\./.test(usage)) return null;
+        for (const token of usage.split(/\s+/).slice(1)) {
+            const bracketed = /^\[.*\]$/.test(token);
+            const bare = token.replace(/[\[\]]/g, "");
+            if (bracketed && !bare.includes("|")) return null;
+            if (bracketed) grouped = true;
+            for (const option of bare.split("|")) {
+                if (option) words.add(option.toLowerCase());
+            }
+        }
+    }
+    return grouped ? words : null;
+}
+
+function argumentsOk(command) {
+    const [first = "", ...rest] = command.trim().replace(/^!+/, "").split(/\s+/);
+    const name = first.toLowerCase();
+    if (name === "ai" || !rest.length || !rest[0]) return true;
+    const usages = DETAILS[name]?.usage;
+    if (!usages) return true;
+    const allowed = allowedWords(usages);
+    return !allowed || allowed.has(rest[0].toLowerCase());
+}
+
+function aiSubcommandOk(command) {
+    const [first = "", second = ""] = command.trim().replace(/^!+/, "").split(/\s+/);
+    return first.toLowerCase() !== "ai" || Boolean(AI_SUBCOMMANDS[second.toLowerCase()]) || Boolean(second);
+}
+
+function missingArgs(usages, rest) {
+    if (rest) return false;
+    return usages.length > 0 && usages.every(usage => /<[^>]+>/.test(usage));
+}
+
+function missingPerson(usages, rest, replied) {
+    if (replied || !usages.length || !usages.every(usage => /<@user/.test(usage))) return false;
+    return !/(^|\s)[@+]?\d{5,}(\s|$)/.test(rest);
+}
+
+function check(command, who, replied, said = "") {
     const text = command.trim().replace(/^!+/, "");
-    const [first = "", second = ""] = text.split(/\s+/);
+    const words = text.split(/\s+/);
+    const [first = "", second = ""] = words;
     const name = first.toLowerCase();
     if (name === "ai") {
         const sub = AI_SUBCOMMANDS[second.toLowerCase()];
-        return sub ? { text: `!${text}`, confirm: sub.confirm } : null;
+        if (!sub) return second ? { text: `!${text}`, confirm: false } : null;
+        const wanted = SUBCOMMAND_WORDS[second.toLowerCase()];
+        if (wanted && !wanted.test(said)) {
+            const rest = words.slice(2).join(" ").trim();
+            return ["imagine", "story"].includes(second.toLowerCase()) && rest ? { text: `!ai ${rest}`, confirm: false } : null;
+        }
+        const rest = words.slice(2).join(" ").trim();
+        if (!rest && BARE_QUERIES.has(second.toLowerCase())) return { text: `!${text}`, confirm: false };
+        if (missingArgs([sub.usage], rest)) return null;
+        return { text: `!${text}`, confirm: sub.confirm };
     }
     const found = commandList(who).find(item => item.name === name);
-    return found ? { text: `!${text}`, confirm: found.confirm } : null;
+    const rest = words.slice(1).join(" ").trim();
+    const bareFine = !rest && (BARE_OK.has(name) || (replied && REPLY_OK.has(name)));
+    if (!found || !argumentsOk(text) || (!bareFine && missingArgs(found.detail?.usage || [], rest)) || missingPerson(found.detail?.usage || [], rest, replied)) return null;
+    return { text: `!${text}`, confirm: found.confirm };
 }
 
 async function groupIds(sock, chatId) {
@@ -239,7 +395,8 @@ async function run(sock, msg, commands, prefix, known) {
             message: { extendedTextMessage: { text, contextInfo: { ...context, mentionedJid: mentionsFor(command, msg, known, members) } } },
             messageTimestamp: Math.floor(Date.now() / 1000),
             pushName: msg.pushName,
-            fromAi: true
+            fromAi: true,
+            aiDepth: (msg.aiDepth || 0) + 1
         };
         log.info("ai", `Running "${text}" for ${msg.pushName || digits(msg.key.participant)} in ${describeGroup(msg.key.remoteJid)}`);
         sock.ev.emit("messages.upsert", { messages: [fake], type: "notify" });
@@ -250,14 +407,18 @@ async function plan(sock, msg, commands, { trusted, groupAdmin, prefix = "!", kn
     const who = { trusted, groupAdmin };
     const checked = [];
     for (const command of commands.slice(0, MAX_COMMANDS)) {
-        const ok = check(command, who);
+        const said = msg.message?.conversation || msg.message?.extendedTextMessage?.text || "";
+        const ok = check(command, who, Boolean(msg.message?.extendedTextMessage?.contextInfo?.quotedMessage), said);
         if (ok) {
             checked.push(ok);
         } else {
-            log.info("ai", `Skipped "${command}", the ai is not allowed to run it here`);
+            log.info("ai", `Skipped "${command}", the ai cannot run it like that`);
         }
     }
-    if (!checked.length) return;
+    if (!checked.length) {
+        await reply(sock, msg, "I could not work out a command to run for that, so nothing happened. Try typing it yourself.");
+        return;
+    }
 
     const now = checked.filter(item => !item.confirm).map(item => item.text);
     const later = checked.filter(item => item.confirm).map(item => item.text);
@@ -308,4 +469,4 @@ async function confirm(sock, msg, { chatId, text }) {
     return false;
 }
 
-module.exports = { wantsTool, toolFor, fromTool, aiSubcommandOk, toolFromText, TOOL_NOTE, catalog, wantsCatalog, coveredByCommand, split, bareCommand, plan, confirm };
+module.exports = { refusal, mayRun, wantsTool, toolFor, fromTool, aiSubcommandOk, argumentsOk, toolFromText, TOOL_NOTE, catalog, wantsCatalog, coveredByCommand, split, bareCommand, plan, confirm };

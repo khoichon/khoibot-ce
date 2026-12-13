@@ -1008,30 +1008,161 @@ async function handleImage(sock, msg, ctx) {
 }
 
 
-async function handlePokemon(sock, msg, ctx) {
-    const input = argsOf(ctx.text).toLowerCase().replace(/\s+/g, "-");
-    if (!input) {
-        return usage(sock, msg, ctx, "pokemon <name or number>");
+const POKEMON_LIST_MS = 24 * 60 * 60 * 1000;
+const POKEMON_REGIONS = { alolan: "alola", alola: "alola", galarian: "galar", galar: "galar", hisuian: "hisui", hisui: "hisui", paldean: "paldea", paldea: "paldea" };
+let pokemonLists = null;
+
+function pokemonSlug(raw) {
+    const words = raw.toLowerCase()
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/\u2640/g, " f")
+        .replace(/\u2642/g, " m")
+        .replace(/[.'\u2019:]/g, "")
+        .split(/[\s_-]+/)
+        .filter(Boolean);
+
+    let shiny = false;
+    const extra = [];
+    const rest = [];
+    for (const word of words) {
+        if (word === "shiny") {
+            shiny = true;
+        } else if (Object.hasOwn(POKEMON_REGIONS, word) && !rest.length) {
+            extra.push(POKEMON_REGIONS[word]);
+        } else if (word === "mega" && !rest.length) {
+            extra.push("mega");
+        } else if (word === "gmax" || word === "gigantamax") {
+            extra.push("gmax");
+        } else {
+            rest.push(word);
+        }
     }
-    if (!/^[a-z0-9.'-]{1,40}$/.test(input)) {
+
+    if (extra.includes("mega") && /^[xy]$/.test(rest[rest.length - 1] || "") && rest.length > 1) {
+        extra[extra.indexOf("mega")] = `mega-${rest.pop()}`;
+    }
+
+    const number = /^#?0*(\d{1,4})$/.exec(rest.join(""));
+    if (number && !extra.length) {
+        return { slug: number[1], shiny };
+    }
+    return { slug: [rest.join("-"), ...extra].filter(Boolean).join("-"), shiny };
+}
+
+async function pokemonNames() {
+    if (pokemonLists && Date.now() - pokemonLists.at < POKEMON_LIST_MS) {
+        return pokemonLists;
+    }
+    const [forms, species] = await Promise.all([
+        getJson("https://pokeapi.co/api/v2/pokemon?limit=100000"),
+        getJson("https://pokeapi.co/api/v2/pokemon-species?limit=100000")
+    ]);
+    pokemonLists = {
+        at: Date.now(),
+        forms: forms.results.map(item => item.name),
+        species: new Set(species.results.map(item => item.name))
+    };
+    return pokemonLists;
+}
+
+function editDistance(a, b) {
+    let previous = Array.from({ length: b.length + 1 }, (value, index) => index);
+    for (let i = 1; i <= a.length; i++) {
+        const current = [i];
+        for (let j = 1; j <= b.length; j++) {
+            current[j] = Math.min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+        }
+        previous = current;
+    }
+    return previous[b.length];
+}
+
+function inOrder(short, long) {
+    let at = 0;
+    for (const letter of long) {
+        if (letter === short[at]) {
+            at++;
+        }
+    }
+    return at === short.length;
+}
+
+function closestPokemon(slug, names) {
+    const scored = names.map(name => {
+        let score = editDistance(slug, name) - (inOrder(slug, name) ? 0.25 : 0);
+        if (name.startsWith(slug)) {
+            score = Math.min(score, 0.5 + (name.length - slug.length) / 100);
+        } else if (name.split("-")[0] === slug.split("-")[0]) {
+            score = Math.min(score, 1 + editDistance(slug, name) / 100);
+        }
+        return { name, score };
+    }).sort((a, b) => a.score - b.score || a.name.length - b.name.length);
+
+    const limit = Math.max(1, Math.floor(slug.length / 4));
+    const good = scored.filter(item => item.score <= limit);
+    const near = scored.filter(item => item.score <= Math.max(2, slug.length / 2));
+    return { best: good[0]?.name || null, others: near.slice(0, 5).map(item => item.name) };
+}
+
+async function findPokemon(slug) {
+    const direct = await getJson(`https://pokeapi.co/api/v2/pokemon/${encodeURIComponent(slug)}`, { allow404: true });
+    if (direct) {
+        return { data: direct };
+    }
+    if (/^\d+$/.test(slug)) {
+        return { data: null, suggestions: [] };
+    }
+
+    const lists = await pokemonNames();
+    if (lists.species.has(slug)) {
+        const species = await getJson(`https://pokeapi.co/api/v2/pokemon-species/${encodeURIComponent(slug)}`, { allow404: true });
+        const variety = species?.varieties?.find(item => item.is_default)?.pokemon?.name;
+        if (variety) {
+            return { data: await getJson(`https://pokeapi.co/api/v2/pokemon/${encodeURIComponent(variety)}`, { allow404: true }) };
+        }
+    }
+
+    const { best, others } = closestPokemon(slug, lists.forms);
+    if (!best) {
+        return { data: null, suggestions: others };
+    }
+    return { data: await getJson(`https://pokeapi.co/api/v2/pokemon/${encodeURIComponent(best)}`, { allow404: true }), guessed: true };
+}
+
+function pokemonTitle(name) {
+    return name.replace(/(^|-)([a-z])/g, (whole, dash, letter) => `${dash ? " " : ""}${letter.toUpperCase()}`);
+}
+
+async function handlePokemon(sock, msg, ctx) {
+    const raw = argsOf(ctx.text);
+    if (!raw) {
+        return usage(sock, msg, ctx, "pokemon [shiny] <name or number>");
+    }
+    const { slug, shiny } = pokemonSlug(raw);
+    if (!slug || !/^[a-z0-9-]{1,40}$/.test(slug)) {
         throw new UserError("That does not look like a pokemon name.");
     }
 
-    const data = await getJson(`https://pokeapi.co/api/v2/pokemon/${encodeURIComponent(input)}`, { allow404: true });
+    const found = await findPokemon(slug);
+    const data = found.data;
     if (!data) {
-        throw new UserError("I could not find that pokemon.");
+        const ideas = found.suggestions?.length ? ` Did you mean ${found.suggestions.map(pokemonTitle).join(", ")}?` : "";
+        throw new UserError(`I could not find that pokemon.${ideas}`);
     }
 
     const stat = key => data.stats.find(item => item.stat.name === key)?.base_stat ?? "?";
     const caption = [
-        `*${data.name.replace(/(^|-)([a-z])/g, (whole, dash, letter) => `${dash ? " " : ""}${letter.toUpperCase()}`)}* (#${data.id})`,
+        ...(found.guessed ? [`Closest match for "${raw}":`] : []),
+        `*${pokemonTitle(data.name)}*${shiny ? " (shiny)" : ""} (#${data.id})`,
         `Type: ${data.types.map(item => item.type.name).join(", ")}`,
         `Height: ${data.height / 10} m, weight: ${data.weight / 10} kg`,
         `Abilities: ${data.abilities.map(item => item.ability.name).join(", ")}`,
         `HP ${stat("hp")}, attack ${stat("attack")}, defense ${stat("defense")}, sp. atk ${stat("special-attack")}, sp. def ${stat("special-defense")}, speed ${stat("speed")}`
     ].join("\n");
 
-    const art = data.sprites?.other?.["official-artwork"]?.front_default || data.sprites?.front_default;
+    const artwork = data.sprites?.other?.["official-artwork"];
+    const art = (shiny ? artwork?.front_shiny || data.sprites?.front_shiny : null) || artwork?.front_default || data.sprites?.front_default;
     const picture = art ? await downloadImage(art, ["image/png", "image/jpeg", "image/webp"], MAX_IMAGE_BYTES) : null;
     if (picture) {
         return sendImage(sock, msg, picture.buffer, caption);

@@ -16,14 +16,14 @@ const BADWORDLOG_LEVELS = [
 ];
 
 // what the bot can do when someone reaches the warning limit
-const WARN_ACTIONS = ["kick", "ban", "mute", "notify"];
+const WARN_ACTIONS = ["kick", "ban", "shush", "notify"];
 
 // warnaction used to be one word, now it can be a list. an old single word still works.
 // the old none is called notify now. it can be stacked with kick and ban like the rest
 function normalizeWarnActions(raw) {
-    const renamed = (Array.isArray(raw) ? raw : [raw]).map(action => (action === "none" ? "notify" : action));
+    const renamed = (Array.isArray(raw) ? raw : [raw]).map(action => (action === "none" ? "notify" : action === "mute" ? "shush" : action));
     const picked = [...new Set(renamed.filter(action => WARN_ACTIONS.includes(action)))];
-    const allowed = picked.includes("kick") ? picked.filter(action => action !== "mute") : picked;
+    const allowed = picked.includes("kick") ? picked.filter(action => action !== "shush") : picked;
     return allowed.length ? allowed : ["notify"];
 }
 
@@ -52,9 +52,12 @@ function defaultGroupSettings() {
         gamesenabled: true,
         // casino games (blackjack, slots) stay off until someone turns them on with !mod casinoenabled
         casinoenabled: false,
+        pointsenabled: false,
+        gambleenabled: false,
+        hotpotatoenabled: true,
         // !song and !video can be switched off per group with !mod downloadmedia
         downloadmedia: true,
-        // the help menu stays off in every chat until a mod turns it on with !mod helpmenutoggle
+        // the help menu stays off in every chat until a mod turns it on with !mod helpmenuenabled
         enablehelpmenu: false,
         // when this is on only trusted people and group admins can use the bot, off until a mod turns it on
         trustedonly: false,
@@ -97,11 +100,22 @@ function defaultGroupSettings() {
         // !ai works in every chat until someone turns it off with !mod toggleai
         toggleai: true,
         drunkmode: false,
+        antispam: false,
+        spamaction: "warn",
+        spamduration: 5 * 60 * 1000,
+        spammessages: null,
+        badwordthreshold: null,
+        spamseconds: null,
+        spamcounts: ["messages", "stickers", "media"],
+        raidmode: false,
         gametimer: null,
         helpmenutries: 0,
         helpmenuused: {},
         eggcounts: {},
-        eastereggs: true
+        eastereggs: true,
+        community: null,
+        communitywide: true,
+        localsettings: []
     };
 }
 
@@ -158,6 +172,12 @@ function normalizeGroupSettings(raw) {
         coerceBoolean(raw.gamesenabled ?? raw.gamesEnabled, true);
 
     settings.casinoenabled = coerceBoolean(raw.casinoenabled, false);
+
+    settings.pointsenabled = coerceBoolean(raw.pointsenabled, false);
+
+    settings.gambleenabled = coerceBoolean(raw.gambleenabled, false);
+
+    settings.hotpotatoenabled = coerceBoolean(raw.hotpotatoenabled, true);
 
     settings.downloadmedia = coerceBoolean(raw.downloadmedia, true);
 
@@ -274,6 +294,46 @@ function normalizeGroupSettings(raw) {
         Number.isInteger(raw.gametimer) && raw.gametimer >= 10 && raw.gametimer <= 3600
             ? raw.gametimer
             : null;
+
+    settings.antispam = coerceBoolean(raw.antispam, false);
+
+    const spamAction = raw.spamaction === "mute" ? "shush" : raw.spamaction;
+    settings.spamaction = ["delete", "warn", "shush"].includes(spamAction) ? spamAction : "warn";
+
+    settings.spamduration =
+        Number.isInteger(raw.spamduration) && raw.spamduration >= 0 && raw.spamduration <= 30 * 24 * 60 * 60 * 1000
+            ? raw.spamduration
+            : 5 * 60 * 1000;
+
+    settings.badwordthreshold =
+        typeof raw.badwordthreshold === "number" && raw.badwordthreshold >= 0.5 && raw.badwordthreshold <= 0.99
+            ? raw.badwordthreshold
+            : null;
+
+    settings.spammessages =
+        Number.isInteger(raw.spammessages) && raw.spammessages >= 2 && raw.spammessages <= 50
+            ? raw.spammessages
+            : null;
+
+    const spamKinds = Array.isArray(raw.spamcounts)
+        ? [...new Set(raw.spamcounts.filter(kind => ["messages", "stickers", "media"].includes(kind)))]
+        : [];
+    settings.spamcounts = spamKinds.length ? spamKinds : ["messages", "stickers", "media"];
+
+    settings.spamseconds =
+        Number.isInteger(raw.spamseconds) && raw.spamseconds >= 2 && raw.spamseconds <= 120
+            ? raw.spamseconds
+            : null;
+
+    settings.raidmode = coerceBoolean(raw.raidmode, false);
+
+    settings.community = typeof raw.community === "string" && raw.community.endsWith("@g.us") ? raw.community : null;
+
+    settings.communitywide = coerceBoolean(raw.communitywide, true);
+
+    settings.localsettings = Array.isArray(raw.localsettings)
+        ? [...new Set(raw.localsettings.filter(key => typeof key === "string" && key))]
+        : [];
 
     for (const key of Object.keys(raw)) {
         if (!(key in settings)) {

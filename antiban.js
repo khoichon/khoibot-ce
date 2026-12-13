@@ -6,6 +6,7 @@ const path = require("node:path");
 const { reply } = require("./utils.js");
 const { log } = require("./logging.js");
 const { keepBrokenCopy } = require("./backup.js");
+const lockdown = require("./lockdown.js");
 
 const STATE_FILE = path.join(__dirname, "antiban-state.json");
 
@@ -278,7 +279,7 @@ function riskScore() {
     for (const event of healthEvents) {
         score += HEALTH_POINTS[event.kind] || 0;
     }
-    return Math.min(100, score);
+    return lockdown.active() ? 100 : Math.min(100, score);
 }
 
 function riskLevel() {
@@ -306,14 +307,14 @@ function riskLevel() {
 
 // anything above low means half speed (double the delay, half the limits)
 function riskFactor() {
-    return plusEnabled() && riskLevel() !== "low" ? 0.5 : 1;
+    return (plusEnabled() || lockdown.active()) && riskLevel() !== "low" ? 0.5 : 1;
 }
 
 // high risk only lets the important stuff through, critical lets nothing through
 function riskAllows(priority) {
     const level = riskLevel();
     if (level === "critical") {
-        return false;
+        return lockdown.active() && pausedUntil <= clock.now() && priority === "high";
     }
     return level !== "high" || priority === "high";
 }
@@ -582,7 +583,7 @@ function installSendGuard(sock) {
         }
 
         // plus mode has its own queue (priority, retries, risk checks)
-        if (plusEnabled()) {
+        if (plusEnabled() || lockdown.active()) {
             return plusSend(jid, content, options, priority);
         }
 
@@ -753,13 +754,14 @@ function commandCooldownSeconds(name) {
 // True if the command should be ignored silently (bot off, on cooldown, or
 // over the !pfp cap). A "slow down" reply would just be another message.
 // Cooldowns are per person across all chats. Trusted users are exempt.
-function shouldIgnoreCommand({ text, trusted, senderJid }) {
+function shouldIgnoreCommand({ text, trusted, senderJid, animated = false }) {
     if (!antibanEnabled() || trusted) {
         return false;
     }
 
     const words = String(text).trim().split(/\s+/);
-    const name = words[0].toLowerCase();
+    const typed = words[0].toLowerCase();
+    const name = typed === "!sticker" && animated ? "!animsticker" : typed;
     if (!name.startsWith("!")) {
         return false;
     }
@@ -1027,11 +1029,11 @@ async function handleStatus(sock, msg, { text, trusted, commandPrefix }) {
 
     // just the ban risk line, nothing else
     if (action === "banrisk") {
-        if (!plusEnabled()) {
+        if (!plusEnabled() && !lockdown.active()) {
             await sayNow(sock, msg, "Ban risk tracking is turned off. Set ENABLE_ANTIBAN_PLUS=1 to use it.");
             return;
         }
-        await sayNow(sock, msg, `Ban risk: ${riskScore()}/100 (${riskLevel()})`);
+        await sayNow(sock, msg, `Ban risk: ${riskScore()}/100 (${riskLevel()}${lockdown.active() ? ", lockdown" : ""})`);
         return;
     }
 
@@ -1090,7 +1092,7 @@ async function handleStatus(sock, msg, { text, trusted, commandPrefix }) {
         `Bot: ${state.off ? "off" : "on"}`,
         `Message delay: ${describeDelay(currentDelay())}`,
         `Sent: ${lastMinute} in the last minute (limit ${perMinute}), ${sentTimes.length} in the last hour (limit ${perHour})`,
-        ...(plusEnabled() ? [`Ban risk: ${riskScore()}/100 (${riskLevel()})`] : []),
+        ...(plusEnabled() || lockdown.active() ? [`Ban risk: ${riskScore()}/100 (${riskLevel()}${lockdown.active() ? ", lockdown" : ""})`] : []),
         `Command cooldown: ${describeCooldown()}`,
         `Own cooldowns: ${perCommand}`
     ].join("\n"));

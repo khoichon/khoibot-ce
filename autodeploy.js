@@ -64,6 +64,24 @@ async function brokenFile(changed, dir = __dirname) {
     return null;
 }
 
+function missingModule(changed, dir = __dirname) {
+    for (const file of changed.split("\n").map(line => line.trim()).filter(line => line.endsWith(".js"))) {
+        const full = path.join(dir, file);
+        if (!fs.existsSync(full)) {
+            continue;
+        }
+        const source = fs.readFileSync(full, "utf8");
+        for (const match of source.matchAll(/\brequire\(\s*["'`](\.{1,2}\/[^"'`]+)["'`]\s*\)/g)) {
+            try {
+                require.resolve(path.resolve(path.dirname(full), match[1]));
+            } catch {
+                return { file, message: `needs ${match[1]} but that file is not there` };
+            }
+        }
+    }
+    return null;
+}
+
 const DETOXIFY_PM2_NAME = process.env.DETOXIFY_PM2_NAME || "detoxify";
 
 function detoxifyPython(dir = __dirname) {
@@ -143,11 +161,11 @@ async function check(beforeRestart) {
         }
 
         const changed = await git("diff", "--name-only", before, "HEAD");
-        const broken = await brokenFile(changed) || await brokenPython(changed);
+        const broken = await brokenFile(changed) || missingModule(changed) || await brokenPython(changed);
         if (broken) {
             failedAt = latest;
             await git("reset", "--keep", before);
-            log.error("deploy", `${broken.file} does not parse, went back to the old version and not restarting:`, broken.message);
+            log.error("deploy", `${broken.file} is broken, went back to the old version and not restarting:`, broken.message);
             return;
         }
         if (/^package(-lock)?\.json$/m.test(changed)) {
@@ -207,4 +225,4 @@ function start({ beforeRestart } = {}) {
     setInterval(() => check(beforeRestart), CHECK_MINUTES * 60 * 1000).unref();
 }
 
-module.exports = { start, check, brokenFile, brokenPython, touchesDetoxify };
+module.exports = { start, check, brokenFile, missingModule, brokenPython, touchesDetoxify };

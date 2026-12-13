@@ -103,6 +103,7 @@ function calculateEquation(expression) {
             .toLowerCase()
             .replace(/\s+/g, "")
             .replace(/π/g, "pi")
+            .replace(/√(\d+(?:\.\d+)?|pi|e|[a-z]+\([^()]*\)|\([^()]*\))/g, "sqrt($1)")
             .replace(/×/g, "*")
             .replace(/÷/g, "/")
             .replace(/\*\*/g, "^")
@@ -121,6 +122,15 @@ function calculateEquation(expression) {
         };
 
         const tidy = (n) => Math.round(n * 1e12) / 1e12;
+        const addClean = (a, b) => {
+            const sum = a + b;
+            const scale = Math.max(Math.abs(a), Math.abs(b));
+            if (!scale || !Number.isFinite(sum) || scale >= 1e15) {
+                return sum;
+            }
+            const decimals = 14 - Math.floor(Math.log10(scale));
+            return decimals > 100 ? sum : Number(sum.toFixed(Math.max(0, decimals)));
+        };
         const toRad = (d) => (d * Math.PI) / 180;
         const toDeg = (r) => (r * 180) / Math.PI;
         const sind = (d) => tidy(Math.sin(toRad(d)));
@@ -445,9 +455,9 @@ function calculateEquation(expression) {
 
             while (true) {
                 if (consume("+")) {
-                    value += parseMulDiv();
+                    value = addClean(value, parseMulDiv());
                 } else if (consume("-")) {
-                    value -= parseMulDiv();
+                    value = addClean(value, -parseMulDiv());
                 } else {
                     break;
                 }
