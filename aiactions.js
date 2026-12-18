@@ -2,7 +2,7 @@ const { CATEGORIES, DETAILS, MOD_SETTINGS } = require("./help.js");
 const { reply } = require("./utils.js");
 const { log, describeGroup } = require("./logging.js");
 
-const NEVER = new Set(["special", "blacklist", "antiban", "messagedelay", "messagecooldown", "bot", "menu"]);
+const NEVER = new Set(["special", "blacklist", "antiban", "messagedelay", "messagecooldown", "groupcooldown", "bot", "menu"]);
 const HELP_ENTRY = { name: "help", confirm: false, detail: { usage: ["help", "help <command>"], about: "Shows the help menu, or details about one command." } };
 const AI_SUBCOMMANDS = {
     imagine: { usage: "ai imagine <description>", about: "Draws a picture.", confirm: false },

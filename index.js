@@ -15,7 +15,8 @@ const {
     default: makeWASocket,
     useMultiFileAuthState,
     DisconnectReason,
-    fetchLatestWaWebVersion
+    fetchLatestWaWebVersion,
+    normalizeMessageContent
 } = require("baileys");
 
 const qrcode = require("qrcode-terminal");
@@ -69,7 +70,7 @@ const help = require("./help.js");
 const logging = require("./logging.js");
 const { log } = logging;
 
-const { isToxic } = require("./moderation.js");
+const { isToxic, hasSlur } = require("./moderation.js");
 
 const ENV_BADWORD_THRESHOLD = Number(process.env.BADWORD_THRESHOLD);
 const MOD_RENAMES = {
@@ -232,9 +233,25 @@ const commandPrefix = devMode ? "t!" : "!";
 const KNOWN_COMMANDS = new Set([
     "archive", "delete", "dns", "expand", "flight", "gif", "github", "hn", "image", "ip", "isup", "news", "pinghost", "pokemon", "qr", "read", "reddit", "redirects", "screenshot", "song", "tldr", "youtube",
     "video", "ytinfo", "tscss", "hangman", "slowmode", "togif", "toimage", "tomp3", "trivia",
-    "ai", "anagram", "animsticker", "antiban", "lockdown", "casino", "automute", "autounmute", "ban", "blackjack", "blacklist", "bot", "cat", "chess", "calc", "coin", "compliment", "connect4", "credits", "crossword", "decrypt", "define", "deletelog", "docs", "dog", "down", "drunkify", "edit", "execute", "fact", "func", "help", "hotpotato", "joke", "math", "meme", "menu", "messagecooldown", "messagedelay", "minesweeper", "mod", "modlog", "mute", "shush", "numguess", "pass", "pfp", "plane", "plot", "quote", "roast", "roll", "rps", "scp", "ship", "slots", "special", "sticker", "summarise", "tournament", "translate", "tts", "ttssearch", "ts", "ttt", "unban", "unmute", "unshush", "unwarn", "up", "warn", "weather", "websearch", "whoami", "wiki", "wordchain", "wordle", "warnings",
+    "ai", "anagram", "animsticker", "antiban", "lockdown", "casino", "automute", "autounmute", "ban", "blackjack", "blacklist", "bot", "cat", "chess", "chineseify", "calc", "coin", "compliment", "connect4", "credits", "crossword", "decrypt", "define", "deletelog", "docs", "dog", "down", "drunkify", "edit", "execute", "fact", "func", "groupcooldown", "help", "hotpotato", "joke", "littranslate", "math", "meme", "menu", "messagecooldown", "messagedelay", "minesweeper", "mod", "modlog", "mute", "shush", "numguess", "pass", "pfp", "plane", "plot", "quote", "roast", "roll", "rps", "scp", "ship", "slots", "special", "sticker", "summarise", "tournament", "translate", "tts", "ttssearch", "ts", "ttt", "unban", "unmute", "unshush", "unwarn", "up", "warn", "weather", "websearch", "whoami", "wiki", "wordchain", "wordle", "warnings",
     "promote", "demote", "blame", "hello", "rm", "sudo", "thank", "thanks"
 ]);
+
+function writtenIn(message) {
+    const content = normalizeMessageContent(message);
+    const poll = content?.pollCreationMessage || content?.pollCreationMessageV2 || content?.pollCreationMessageV3;
+    return [
+        content?.conversation,
+        content?.extendedTextMessage?.text,
+        content?.imageMessage?.caption,
+        content?.videoMessage?.caption,
+        content?.documentMessage?.caption,
+        poll?.name,
+        ...(poll?.options || []).map(option => option.optionName)
+    ].filter(Boolean).join("\n");
+}
+
+const READS_THE_REPLY = /^\s*!(?:(?:ai|summarise(?!\s+\d+$)|ts|tscss|tts)(?:\s|$)|(?:quote|littranslate)\s*$|translate(?:\s+\S+)?\s*$|chineseify(?:\s+-(?:ai|table))*\s*$)/i;
 
 const WORDLE_SUBCOMMANDS = new Set(["", "cancel", "hint"]);
 
@@ -911,7 +928,7 @@ const startSock = async () => {
             const blacklisted = [];
             for (const entry of participants) {
                 const ids = typeof entry === "string" ? [entry] : [entry?.id, entry?.phoneNumber, entry?.lid];
-                (extras.isBlacklisted(ids) ? blacklisted : newcomers).push(entry);
+                (extras.isBlacklisted(groupId, ids) ? blacklisted : newcomers).push(entry);
             }
 
             if (blacklisted.length) {
@@ -966,7 +983,7 @@ const startSock = async () => {
     async function moderateEdit(rawKey, editedMessage, pushName) {
         try {
             const chatId = rawKey?.remoteJid;
-            const text = getText(editedMessage);
+            const text = writtenIn(editedMessage);
             if (!chatId || !text || !rawKey.id) {
                 return;
             }
@@ -997,11 +1014,13 @@ const startSock = async () => {
             if (!chatId.endsWith("@g.us")) {
                 return;
             }
-            const noSay = getGroupSetting(chatId, "antibadwordnosay");
-            if (!isGroupEnabled(chatId) || isKnownCommand(text) || (!getGroupSetting(chatId, "antibadword") && !noSay)) {
+            const nosaySetting = getGroupSetting(chatId, "antibadwordnosay");
+            const slur = hasSlur(text);
+            if (!isGroupEnabled(chatId) || (!slur && isKnownCommand(text)) || (!getGroupSetting(chatId, "antibadword") && !nosaySetting)) {
                 return;
             }
-            const result = await isToxic(text, badwordThreshold(chatId), { scaleShort: true });
+            const noSay = slur || nosaySetting;
+            const result = slur ? { toxic: true, score: 1 } : await isToxic(text, badwordThreshold(chatId), { scaleShort: true });
             if (!result.toxic) {
                 return;
             }
@@ -1139,7 +1158,7 @@ const startSock = async () => {
                     const botIsAdmin = await isBotAdmin(mediaChatId);
 
                     // nosay deletes quietly, everything else says why
-                    if (!getGroupSetting(mediaChatId, "antibadwordnosay")) {
+                    if (verdict.reason !== "slur" && !getGroupSetting(mediaChatId, "antibadwordnosay")) {
                         const mode = getGroupSetting(mediaChatId, "badwordlog");
                         let note = (botIsAdmin ? "This " + verdict.kind + " was deleted. " : "") + "Please be nice.";
                         if (getGroupSetting(mediaChatId, "antibadwordreport")) {
@@ -1190,6 +1209,28 @@ const startSock = async () => {
 
             if (msg.key.remoteJid.endsWith("@g.us")) {
                 deletelog.remember(msg, [mediaTag, receivedText].filter(Boolean).join(" "));
+            }
+
+            const slurChatId = msg.key.remoteJid;
+            if (
+                slurChatId.endsWith("@g.us") &&
+                (getGroupSetting(slurChatId, "antibadword") || getGroupSetting(slurChatId, "antibadwordnosay")) &&
+                isGroupEnabled(slurChatId) &&
+                hasSlur(writtenIn(msg.message))
+            ) {
+                const botIsAdmin = await isBotAdmin(slurChatId);
+                log.info("mod", `Slur: ${botIsAdmin ? "deleted" : "not deleted (bot is not an admin)"} a message from ${msg.pushName || msg.key.participant}`);
+                if (botIsAdmin) {
+                    await sock.sendMessage(slurChatId, { delete: msg.key });
+                    if (extras.extraCommandsEnabled()) {
+                        try {
+                            await extras.curseDeleted(sock, msg, { chatId: slurChatId, senderJid: msg.key.participant || msg.key.participantAlt || slurChatId });
+                        } catch (error) {
+                            log.error("mod", "Could not give the curse warning:", error);
+                        }
+                    }
+                }
+                continue;
             }
 
             if (!receivedText) {
@@ -1578,6 +1619,16 @@ Toxicity score: ${result.score}`
                     // ====================================================
                     // Commands
                     // ====================================================
+
+                    if (
+                        isGroup &&
+                        text.trimStart().startsWith("!") &&
+                        (getGroupSetting(chatId, "antibadword") || getGroupSetting(chatId, "antibadwordnosay")) &&
+                        (hasSlur(writtenIn(msg.message)) ||
+                            (READS_THE_REPLY.test(text) && hasSlur(writtenIn(normalizeMessageContent(msg.message)?.extendedTextMessage?.contextInfo?.quotedMessage))))
+                    ) {
+                        continue;
+                    }
 
                     if (await lockdown.handleCommand(sock, msg, { text, trusted, commandPrefix })) {
                         continue;
@@ -4062,7 +4113,7 @@ Toxicity score: ${result.score}`
                             continue;
                         }
 
-                        await reply(sock, msg, extras.blacklistCommand(text.trim().split(/\s+/).slice(1)));
+                        await reply(sock, msg, extras.blacklistCommand(chatId, text.trim().split(/\s+/).slice(1)));
                         continue;
                     }
 

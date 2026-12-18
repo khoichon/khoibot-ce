@@ -234,6 +234,7 @@ const LOCAL_ONLY = new Set([
     "communitywide",
     "localsettings",
     "trustedonly",
+    "groupcooldown",
     "slowmode",
     "tags",
     "helpmenutries",

@@ -3,9 +3,10 @@
 const fs = require("node:fs");
 const path = require("node:path");
 
-const { reply } = require("./utils.js");
+const { reply, getText } = require("./utils.js");
 const { log } = require("./logging.js");
 const { keepBrokenCopy } = require("./backup.js");
+const { getGroupSetting, setGroupSetting, isTrusted } = require("./config.js");
 const lockdown = require("./lockdown.js");
 
 const STATE_FILE = path.join(__dirname, "antiban-state.json");
@@ -38,7 +39,9 @@ function limits() {
         // how long nothing goes out after WhatsApp answers 403, in minutes
         forbiddenPauseMs: numberSetting("ANTIBAN_FORBIDDEN_PAUSE", 15) * 60 * 1000,
         // and for a second 403 within the hour, in minutes
-        forbiddenRepeatPauseMs: numberSetting("ANTIBAN_FORBIDDEN_PAUSE_REPEAT", 45) * 60 * 1000
+        forbiddenRepeatPauseMs: numberSetting("ANTIBAN_FORBIDDEN_PAUSE_REPEAT", 45) * 60 * 1000,
+        modGapMinMs: numberSetting("ANTIBAN_MOD_GAP_MIN", 1) * 1000,
+        modGapMaxMs: Math.max(numberSetting("ANTIBAN_MOD_GAP_MIN", 1), numberSetting("ANTIBAN_MOD_GAP_MAX", 3)) * 1000
     };
 }
 
@@ -47,7 +50,7 @@ const MAX_QUEUE_WAIT_MS = 120 * 1000;
 
 // Commands that call outside services or use a lot of CPU.
 const HEAVY_COMMANDS = new Set([
-    "!song", "!video", "!togif", "!tomp3", "!tts", "!ts", "!tscss", "!sticker", "!animsticker", "!edit", "!translate", "!wiki", "!define", "!fact", "!joke",
+    "!song", "!video", "!togif", "!tomp3", "!tts", "!ts", "!tscss", "!sticker", "!animsticker", "!edit", "!translate", "!chineseify", "!wiki", "!define", "!fact", "!joke",
     "!summarise", "!plane", "!weather", "!scp", "!roast", "!compliment", "!websearch", "!read", "!tldr", "!screenshot", "!gif", "!image"
 ]);
 
@@ -82,7 +85,7 @@ let clock = {
 // cooldown is { normal, heavy } in seconds, or null for the default.
 // commandCooldowns is { "!plot": seconds, ... } for the commands changed so far.
 // limits is { perMinute, perHour } set with !antiban, or null for the env/defaults.
-let state = { messageDelay: null, cooldown: null, cooldownOn: true, off: false, commandCooldowns: {}, limits: null };
+let state = { messageDelay: null, switchGap: null, cooldown: null, cooldownOn: true, off: false, commandCooldowns: {}, limits: null };
 
 function loadState() {
     try {
@@ -97,6 +100,16 @@ function loadState() {
                 delay.max >= delay.min
             ) {
                 state.messageDelay = { min: delay.min, max: delay.max };
+            }
+            const gap = saved.switchGap;
+            if (
+                gap &&
+                Number.isFinite(gap.min) &&
+                Number.isFinite(gap.max) &&
+                gap.min >= 0 &&
+                gap.max >= gap.min
+            ) {
+                state.switchGap = { min: gap.min, max: gap.max };
             }
             const cd = saved.cooldown;
             if (cd && Number.isFinite(cd.normal) && Number.isFinite(cd.heavy) && cd.normal >= 0 && cd.heavy >= 0) {
@@ -158,6 +171,23 @@ function defaultDelay() {
 
 function currentDelay() {
     return state.messageDelay || defaultDelay();
+}
+
+function defaultSwitchGap() {
+    const min = Number(process.env.MESSAGE_SWITCH_GAP_DEFAULT_MIN);
+    const max = Number(process.env.MESSAGE_SWITCH_GAP_DEFAULT_MAX);
+    if (
+        process.env.MESSAGE_SWITCH_GAP_DEFAULT_MIN !== undefined &&
+        process.env.MESSAGE_SWITCH_GAP_DEFAULT_MAX !== undefined &&
+        Number.isFinite(min) && Number.isFinite(max) && min >= 0 && max >= min
+    ) {
+        return { min, max };
+    }
+    return { min: 2, max: 5 };
+}
+
+function currentSwitchGap() {
+    return state.switchGap || defaultSwitchGap();
 }
 
 function describeDelay(delay) {
@@ -435,16 +465,135 @@ function withoutPriority(options) {
     return rest;
 }
 
+function answersTrustedCommand(options) {
+    const quoted = options?.quoted;
+    if (!quoted?.key || quoted.fromAi) {
+        return false;
+    }
+    const { message, key } = quoted;
+    const text = getText(message) ?? message?.imageMessage?.caption ?? message?.videoMessage?.caption;
+    return /^\s*t?![a-z]/i.test(text || "") &&
+        [key.participant, key.participantAlt, key.remoteJidAlt, key.remoteJid].some(id => isTrusted(id));
+}
+
 // ---------- Outgoing messages ----------
-    
-// Wraps sock.sendMessage: typing delay, rate limits, bot on/off. Messages to one
-// chat stay in order. A dropped message resolves to undefined.
+
+const lane = { tail: Promise.resolve(), lastChat: null, lastSentAt: -Infinity, lastModAt: -Infinity };
+
+let sendTimeoutMs = 120 * 1000;
+
+function enqueue(task) {
+    const run = lane.tail.then(task);
+    lane.tail = run.then(() => {}, () => {});
+    return run;
+}
+
+function withTimeout(promise) {
+    if (!(sendTimeoutMs > 0)) {
+        return promise;
+    }
+    let timer;
+    const stuck = new Promise((resolve, reject) => {
+        timer = setTimeout(() => reject(new Error("The send took too long, moving on")), sendTimeoutMs);
+    });
+    return Promise.race([promise, stuck]).finally(() => clearTimeout(timer));
+}
+
+async function pauseBeforeSend(sock, jid, content, slowdown) {
+    if (lane.lastChat !== null && lane.lastChat !== jid) {
+        const gap = currentSwitchGap();
+        if (gap.max > 0) {
+            const gapMs = Math.round((gap.min + Math.random() * (gap.max - gap.min)) * 1000 * slowdown);
+            const leftMs = gapMs - (clock.now() - lane.lastSentAt);
+            if (leftMs > 0) {
+                await clock.sleep(leftMs);
+            }
+        }
+    }
+    lane.lastChat = jid;
+
+    const { min, max } = currentDelay();
+    const waitMs = max > 0
+        ? Math.round((min + Math.random() * (max - min)) * 1000 * slowdown)
+        : 0;
+
+    if (waitMs > 0) {
+        try {
+            await sock.sendPresenceUpdate(presenceFor(content), jid);
+        } catch {
+        }
+        await clock.sleep(waitMs);
+        try {
+            await sock.sendPresenceUpdate("paused", jid);
+        } catch {
+        }
+    }
+}
+
+async function sendAndStamp(jid, send) {
+    try {
+        return await withTimeout(send());
+    } finally {
+        lane.lastChat = jid;
+        lane.lastSentAt = clock.now();
+    }
+}
+
+function paceModAction(run) {
+    return enqueue(async () => {
+        const { modGapMinMs, modGapMaxMs } = limits();
+        const gap = Math.round(modGapMinMs + Math.random() * (modGapMaxMs - modGapMinMs));
+        const wait = gap - (clock.now() - lane.lastModAt);
+        if (wait > 0) {
+            await clock.sleep(wait);
+        }
+        try {
+            return await withTimeout(run());
+        } finally {
+            lane.lastModAt = clock.now();
+        }
+    });
+}
+
 function installSendGuard(sock) {
     const original = sock.sendMessage.bind(sock);
-    const queues = new Map();
+    const originalUpdate = typeof sock.groupParticipantsUpdate === "function"
+        ? sock.groupParticipantsUpdate.bind(sock)
+        : null;
 
     // Sends without the delay or rate limits. Used by !ping (so the timing is accurate) and by the !bot and !antiban replies.
     sock.sendMessageImmediate = original;
+
+    if (originalUpdate) {
+        sock.groupParticipantsUpdate = async (jid, participants, action) => {
+            if ((action !== "remove" && action !== "add") || !Array.isArray(participants)) {
+                return originalUpdate(jid, participants, action);
+            }
+            if (participants.length <= 1) {
+                return paceModAction(() => originalUpdate(jid, participants, action));
+            }
+
+            const results = [];
+            let failures = 0;
+            let firstError = null;
+            for (const participant of participants) {
+                try {
+                    const done = await paceModAction(() => originalUpdate(jid, [participant], action));
+                    if (Array.isArray(done)) {
+                        results.push(...done);
+                    }
+                } catch (error) {
+                    failures++;
+                    firstError = firstError || error;
+                    results.push({ status: "500", jid: participant });
+                }
+            }
+            if (failures === participants.length) {
+                throw firstError;
+            }
+            return results;
+        };
+    }
 
     // the plus queue. one per chat, most important first, retries if a send fails
     const plusQueues = new Map();
@@ -488,7 +637,7 @@ function installSendGuard(sock) {
 
             queue.items.shift();
             try {
-                item.resolve(await sendPlusItem(jid, item));
+                item.resolve(await enqueue(() => sendPlusItem(jid, item)));
             } catch (error) {
                 item.reject(error);
             }
@@ -498,24 +647,8 @@ function installSendGuard(sock) {
     }
 
     async function sendPlusItem(jid, item) {
-        const { min, max } = currentDelay();
-        const slowdown = 1 / riskFactor();
-        const waitMs = max > 0
-            ? Math.round((min + Math.random() * (max - min)) * 1000 * slowdown)
-            : 0;
-
-        if (waitMs > 0) {
-            try {
-                await sock.sendPresenceUpdate(presenceFor(item.content), jid);
-            } catch {
-                // presence is optional
-            }
-            await clock.sleep(waitMs);
-            try {
-                await sock.sendPresenceUpdate("paused", jid);
-            } catch {
-                // presence is optional
-            }
+        if (!item.skipQueue) {
+            await pauseBeforeSend(sock, jid, item.content, 1 / riskFactor());
         }
 
         // got turned off while this was waiting
@@ -525,6 +658,10 @@ function installSendGuard(sock) {
 
         if (!(await takeSlot())) {
             return undefined;
+        }
+
+        if (item.skipQueue && !riskAllows("high")) {
+            return plusSend(jid, item.content, item.options, "high");
         }
 
         // same text in this chat again? shake it up a bit
@@ -539,7 +676,7 @@ function installSendGuard(sock) {
 
         for (let attempt = 0; ; attempt++) {
             try {
-                return await original(jid, content, item.options);
+                return await sendAndStamp(jid, () => original(jid, content, item.options));
             } catch (error) {
                 const closed = isClosedConnection(error);
                 const forbidden = error?.output?.statusCode === 403;
@@ -579,7 +716,15 @@ function installSendGuard(sock) {
 
         // Edits, reactions and deletes are not new messages.
         if (isEditOrReaction) {
+            if (isDelete) {
+                return paceModAction(() => original(jid, content, options));
+            }
             return original(jid, content, options);
+        }
+
+        const skipQueue = priority === "high" && riskFactor() === 1 && answersTrustedCommand(options);
+        if (skipQueue && plusEnabled()) {
+            return sendPlusItem(jid, { content, options, skipQueue });
         }
 
         // plus mode has its own queue (priority, retries, risk checks)
@@ -587,25 +732,9 @@ function installSendGuard(sock) {
             return plusSend(jid, content, options, priority);
         }
 
-        const { min, max } = currentDelay();
-        const waitMs = max > 0
-            ? Math.round((min + Math.random() * (max - min)) * 1000)
-            : 0;
-
-        const previous = queues.get(jid) || Promise.resolve();
-        const run = previous.then(async () => {
-            if (waitMs > 0) {
-                try {
-                    await sock.sendPresenceUpdate(presenceFor(content), jid);
-                } catch {
-                    // presence is optional
-                }
-                await clock.sleep(waitMs);
-                try {
-                    await sock.sendPresenceUpdate("paused", jid);
-                } catch {
-                    // presence is optional
-                }
+        const send = async () => {
+            if (!skipQueue) {
+                await pauseBeforeSend(sock, jid, content, 1);
             }
 
             // Turned off while this message was waiting.
@@ -616,18 +745,9 @@ function installSendGuard(sock) {
             if (!(await takeSlot())) {
                 return undefined;
             }
-            return original(jid, content, options);
-        });
-
-        // Keep the queue going even if this send fails.
-        const tail = run.catch(() => {});
-        queues.set(jid, tail);
-        tail.then(() => {
-            if (queues.get(jid) === tail) {
-                queues.delete(jid);
-            }
-        });
-        return run;
+            return sendAndStamp(jid, () => original(jid, content, options));
+        };
+        return skipQueue ? send() : enqueue(send);
     };
 }
 
@@ -741,6 +861,10 @@ function currentCooldown() {
     return { cooldownMs, heavyCooldownMs };
 }
 
+function ownCooldown(chatId) {
+    return chatId?.endsWith("@g.us") ? getGroupSetting(chatId, "groupcooldown") : null;
+}
+
 const lastCommandAt = new Map();
 
 // When each !pfp lookup went out in the last hour, for the global cap.
@@ -754,7 +878,7 @@ function commandCooldownSeconds(name) {
 // True if the command should be ignored silently (bot off, on cooldown, or
 // over the !pfp cap). A "slow down" reply would just be another message.
 // Cooldowns are per person across all chats. Trusted users are exempt.
-function shouldIgnoreCommand({ text, trusted, senderJid, animated = false }) {
+function shouldIgnoreCommand({ text, trusted, senderJid, chatId, animated = false }) {
     if (!antibanEnabled() || trusted) {
         return false;
     }
@@ -782,7 +906,8 @@ function shouldIgnoreCommand({ text, trusted, senderJid, animated = false }) {
 
     const now = clock.now();
 
-    if (state.cooldownOn) {
+    const own = ownCooldown(chatId);
+    if (own ? own.on !== false : state.cooldownOn) {
         let kind = "normal";
         let gap;
         if (Object.hasOwn(COMMAND_COOLDOWN_DEFAULTS, cooldownKey(name))) {
@@ -790,13 +915,13 @@ function shouldIgnoreCommand({ text, trusted, senderJid, animated = false }) {
             gap = commandCooldownSeconds(kind) * 1000;
         } else if (HEAVY_COMMANDS.has(name)) {
             kind = "heavy";
-            gap = currentCooldown().heavyCooldownMs;
+            gap = own ? own.heavy * 1000 : currentCooldown().heavyCooldownMs;
         } else {
-            gap = currentCooldown().cooldownMs;
+            gap = own ? own.normal * 1000 : currentCooldown().cooldownMs;
         }
 
         if (gap > 0) {
-            const key = `${senderJid}|${kind}`;
+            const key = own ? `${chatId}|${senderJid}|${kind}` : `${senderJid}|${kind}`;
             const last = lastCommandAt.get(key);
             if (last !== undefined && now - last < gap) {
                 return true;
@@ -878,13 +1003,56 @@ async function handleMessageDelay(sock, msg, { text, trusted, commandPrefix }) {
             sock,
             msg,
             `Message delay: ${describeDelay(currentDelay())}${isDefault ? " (default)" : ""}.\n` +
-            `Usage: ${commandPrefix}messagedelay set <min> <max> or ${commandPrefix}messagedelay reset`
+            `Switch gap: ${describeDelay(currentSwitchGap())}${state.switchGap ? "" : " (default)"}.\n` +
+            `Usage: ${commandPrefix}messagedelay set <min> <max>, ${commandPrefix}messagedelay reset or ${commandPrefix}messagedelay switch <min> <max> | off | reset`
+        );
+        return;
+    }
+
+    if (action === "switch" && minArg === undefined) {
+        await reply(
+            sock,
+            msg,
+            `Switch gap: ${describeDelay(currentSwitchGap())}${state.switchGap ? "" : " (default)"}. That's the extra wait when I jump to a different chat.\n` +
+            `Change it with ${commandPrefix}messagedelay switch <min> <max>, ${commandPrefix}messagedelay switch off or ${commandPrefix}messagedelay switch reset`
         );
         return;
     }
 
     if (!trusted) {
         await reply(sock, msg, "Only trusted users may change the message delay.");
+        return;
+    }
+
+    if (action === "switch") {
+        const choice = minArg.toLowerCase();
+        if (choice === "off" || choice === "reset") {
+            state.switchGap = choice === "off" ? { min: 0, max: 0 } : null;
+            saveState();
+            await reply(
+                sock,
+                msg,
+                choice === "off"
+                    ? "Okay, no extra wait when I switch chats anymore."
+                    : `Switch gap is back to the default: ${describeDelay(defaultSwitchGap())}.`
+            );
+            return;
+        }
+
+        const min = Number(minArg);
+        const max = Number(maxArg);
+        if (
+            maxArg === undefined ||
+            !Number.isFinite(min) || !Number.isFinite(max) ||
+            min < 0 || max < min || max > MAX_DELAY_SECONDS
+        ) {
+            await reply(sock, msg, `Usage: ${commandPrefix}messagedelay switch <min> <max> (seconds, 0 to ${MAX_DELAY_SECONDS}, min can't be more than max), or switch off / switch reset`);
+            return;
+        }
+
+        state.switchGap = { min, max };
+        saveState();
+        await reply(sock, msg, max === 0 ? "Okay, no extra wait when I switch chats anymore." : `Switch gap is now ${describeDelay(state.switchGap)}.`);
         return;
     }
 
@@ -913,7 +1081,7 @@ async function handleMessageDelay(sock, msg, { text, trusted, commandPrefix }) {
         return;
     }
 
-    await reply(sock, msg, `Usage: ${commandPrefix}messagedelay [set <min> <max> | reset]`);
+    await reply(sock, msg, `Usage: ${commandPrefix}messagedelay [set <min> <max> | reset | switch <min> <max> | switch off | switch reset]`);
 }
 
 // !bot on|off
@@ -1007,6 +1175,57 @@ async function handleMessageCooldown(sock, msg, { text, trusted, commandPrefix }
     state.cooldown = { normal, heavy };
     saveState();
     await reply(sock, msg, `The command cooldown has been set to ${normal} seconds, or ${heavy} seconds for heavy commands.`);
+}
+
+async function handleGroupCooldown(sock, msg, { text, trusted, commandPrefix }) {
+    const chatId = msg.key.remoteJid;
+    if (!chatId.endsWith("@g.us")) {
+        await reply(sock, msg, "This command only works in groups.");
+        return;
+    }
+
+    const [first, second] = argsOf(text).split(/\s+/).filter(Boolean);
+    const action = (first || "").toLowerCase();
+    const usage = `Usage: ${commandPrefix}groupcooldown <normal commands> <heavy commands> or ${commandPrefix}groupcooldown off|reset`;
+
+    if (!action) {
+        const own = ownCooldown(chatId);
+        const current = !own ? `the normal one (${describeCooldown()})` : own.on === false ? "off" : `${own.normal} seconds, or ${own.heavy} seconds for heavy commands`;
+        await reply(sock, msg, `This group's cooldown is ${current}.\n${usage}`);
+        return;
+    }
+
+    if (!trusted) {
+        await reply(sock, msg, "Only trusted users can change the cooldown here.");
+        return;
+    }
+
+    if (action === "reset") {
+        setGroupSetting(chatId, "groupcooldown", null);
+        await reply(sock, msg, `This group is back on the normal cooldown: ${describeCooldown()}.`);
+        return;
+    }
+
+    if (action === "off") {
+        setGroupSetting(chatId, "groupcooldown", { on: false });
+        await reply(sock, msg, "No more command cooldown in this group.");
+        return;
+    }
+
+    const normal = Number(first);
+    const heavy = Number(second);
+    if (
+        second === undefined ||
+        !Number.isFinite(normal) || !Number.isFinite(heavy) ||
+        normal < 0 || heavy < 0 ||
+        normal > MAX_COOLDOWN_SECONDS || heavy > MAX_COOLDOWN_SECONDS
+    ) {
+        await reply(sock, msg, `${usage} (seconds, from 0 to ${MAX_COOLDOWN_SECONDS})`);
+        return;
+    }
+
+    setGroupSetting(chatId, "groupcooldown", { normal, heavy });
+    await reply(sock, msg, `This group's cooldown is now ${normal} seconds, or ${heavy} seconds for heavy commands.`);
 }
 
 // !antiban [banrisk | perminute <n> | perhour <n> | reset]
@@ -1141,6 +1360,7 @@ const COMMANDS = {
     "!messagedelay": handleMessageDelay,
     "!bot": handleBot,
     "!messagecooldown": handleMessageCooldown,
+    "!groupcooldown": handleGroupCooldown,
     "!antiban": handleStatus
 };
 
@@ -1187,11 +1407,16 @@ module.exports = {
     // Tests only.
     _test: {
         setClock(newClock) { clock = newClock; },
+        setSendTimeout(ms) { sendTimeoutMs = ms; },
         clearCounts() {
             sentTimes.length = 0;
         },
         reset() {
-            state = { messageDelay: null, cooldown: null, cooldownOn: true, off: false, commandCooldowns: {}, limits: null };
+            state = { messageDelay: null, switchGap: null, cooldown: null, cooldownOn: true, off: false, commandCooldowns: {}, limits: null };
+            lane.tail = Promise.resolve();
+            lane.lastChat = null;
+            lane.lastSentAt = -Infinity;
+            lane.lastModAt = -Infinity;
             sentTimes.length = 0;
             lastCommandAt.clear();
             pfpTimes.length = 0;

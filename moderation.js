@@ -46,6 +46,72 @@ function readSymbols(text) {
         .replace(/(?<=\p{L})\|(?=\p{L})/gu, "i");
 }
 
+const LETTER_CLASSES = { a: "[a4@*]", e: "[e3€]", i: "[i1!|*]", o: "[o0*]", s: "[s5$]", g: "[g69]" };
+const slurPattern = word => word.replace(/(.)\1*/g, (run, letter) => (LETTER_CLASSES[letter] || letter) + "{" + run.length + ",}");
+const OTHER_SLURS = new RegExp("^(?:" + ["chink", "chinky", "gook", "kike", "wetback", "beaner", "paki", "coon", "spic", "raghead", "towelhead", "jigaboo", "porchmonkey", "zipperhead", "golliwog", "darkie", "chingchong", "chinaman"].map(slurPattern).join("|") + ")[s5$z]?$|^kelings?$");
+const N_WORD = /n+[i1!|ly*]+[g69q*]{2,}(?:[e3€*]+r|[a4@*]|u+[hr])/;
+const N_WORD_JOINED = /^n+[i1!|ly*]+[g69q*]{2,}(?:[e3€*]+r+|[a4@*]+h?|u+[hr]+)[s5$z!]*$/;
+const N_WORD_SPELLINGS = /^n+[i1!]+(?:g+[a4@]+[hsz5$]*|h{2,}[e3]+r+[s5$z]*|[g69]{2,}[e3]+[sz]?)$/;
+const NOT_SLURS = /^(?:sniggers?|sniggered|sniggerers?|sniggering(?:ly)?|niggard(?:s|ly|liness)?)$/;
+const HARMLESS_AFTER = { chink: ["in", "of"], chinks: ["in", "of"], spic: ["and", "n", "span"] };
+const HARMLESS_BEFORE = { coon: "maine", coons: "maine" };
+
+function symbolLetter(char) {
+    const code = char.codePointAt(0);
+    const base = [0x1F130, 0x1F150, 0x1F170, 0x1F1E6].find(start => code >= start && code < start + 26);
+    return String.fromCharCode(97 + code - base);
+}
+
+function slurText(text) {
+    const plain = String(text || "")
+        .replace(/[\u{1F130}-\u{1F149}\u{1F150}-\u{1F169}\u{1F170}-\u{1F189}\u{1F1E6}-\u{1F1FF}]/gu, symbolLetter)
+        .normalize("NFKC")
+        .normalize("NFD")
+        .replace(/[\p{M}\p{Cf}]/gu, "");
+    return Array.from(plain, char => LOOKALIKES.get(char) || char).join("").toLowerCase();
+}
+
+function isOtherSlur(word) {
+    return /^.?[a-z]/.test(word) && /[a-z].*[a-z]/.test(word) && !/^5pics?$/.test(word) && OTHER_SLURS.test(word);
+}
+
+function slurInPieces(pieces) {
+    for (let start = 0; start < pieces.length; start++) {
+        const word = pieces[start];
+        if (!NOT_SLURS.test(word) && (N_WORD.test(word) || N_WORD_SPELLINGS.test(word))) {
+            return true;
+        }
+        if (isOtherSlur(word) && !HARMLESS_AFTER[word]?.includes(pieces[start + 1]) && (!HARMLESS_BEFORE[word] || pieces[start - 1] !== HARMLESS_BEFORE[word])) {
+            return true;
+        }
+        let joined = word;
+        let spelledOut = word.length === 1;
+        for (let end = start + 1; end < pieces.length && joined.length + pieces[end].length <= 14; end++) {
+            joined += pieces[end];
+            spelledOut = spelledOut && pieces[end].length === 1;
+            if (N_WORD_JOINED.test(joined) && !NOT_SLURS.test(joined)) {
+                return true;
+            }
+            if ((spelledOut || /^(?:porchmonkey|chingchong)s?$/.test(joined)) && isOtherSlur(joined)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+function hasSlur(text) {
+    return [text, readSymbols(text)].some(version => {
+        const plain = slurText(version).replace(/(.)\1{3,}/g, "$1$1$1");
+        return [/[^a-z0-9@$€!|*#]+/, /[^a-z0-9@$€]+/].some(separator => slurInPieces(
+            plain.split(separator)
+                .map(piece => piece.replace(/^[!|*#]+|(?<![!|*#])[!|*#]+$/g, ""))
+                .map(piece => piece.length > 40 ? piece.replace(/\*/g, "").replace(/(.)\1{3,}/g, "$1$1$1") : piece)
+                .filter(Boolean)
+        ));
+    });
+}
+
 const RETRY_DELAY_MS = 2000;
 const RETRY_PAUSE_MS = 15000;
 let retriesPausedUntil = 0;
@@ -305,6 +371,10 @@ async function isImageBad(buffer, threshold = 0.7) {
     const result = await analyzeImage(buffer);
     const text = deobfuscate(result.text || "");
 
+    if (hasSlur(result.text)) {
+        return { bad: true, reason: "slur", score: 1, text };
+    }
+
     if (result.nsfw >= NSFW_THRESHOLD) {
         return { bad: true, reason: "explicit", score: result.nsfw, text };
     }
@@ -321,6 +391,7 @@ module.exports = {
     analyzeText,
     analyzeImage,
     isToxic,
+    hasSlur,
     isImageBad,
     withConnectionRetry,
     isConnectionError,

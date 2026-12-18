@@ -8,6 +8,7 @@ const { execFile } = require("node:child_process");
 const MAX_BYTES = 480 * 1024;
 const FRAME_DELAY_MS = 80;
 const VIDEO_MAX_SECONDS = 8;
+const LONG_MAX_SECONDS = 20;
 const VIDEO_MAX_INPUT_BYTES = 20 * 1024 * 1024;
 const FFMPEG_TIMEOUT_MS = 90 * 1000;
 
@@ -136,6 +137,10 @@ const VIDEO_ATTEMPTS = [
     { fps: 8, quality: 20, seconds: 5, size: 384 }
 ];
 
+const LONG_ATTEMPTS = [
+    [12, 50, 512], [10, 50, 512], [10, 35, 512], [10, 20, 512], [10, 20, 448], [10, 20, 384], [10, 20, 320]
+].map(([fps, quality, size]) => ({ fps, quality, size, seconds: LONG_MAX_SECONDS, long: true }));
+
 function looksLikeText(buffer) {
     const head = buffer.subarray(0, 64);
     if (head.length < 12) {
@@ -151,7 +156,7 @@ function badInput(what) {
 }
 
 // Returns { buffer, reduced } where reduced says if anything past the first try was needed.
-async function videoToWebp(input, { ffmpeg = "ffmpeg" } = {}) {
+async function videoToWebp(input, { ffmpeg = "ffmpeg", long = false } = {}) {
     if (input.length > VIDEO_MAX_INPUT_BYTES) {
         const error = new Error("The video is too large.");
         error.code = "TOO_LARGE";
@@ -168,8 +173,9 @@ async function videoToWebp(input, { ffmpeg = "ffmpeg" } = {}) {
     try {
         await fs.promises.writeFile(source, input);
 
-        for (let attempt = 0; attempt < VIDEO_ATTEMPTS.length; attempt += 1) {
-            const { fps, quality, seconds, size } = VIDEO_ATTEMPTS[attempt];
+        const attempts = long ? [...LONG_ATTEMPTS, ...VIDEO_ATTEMPTS] : VIDEO_ATTEMPTS;
+        for (let attempt = 0; attempt < attempts.length; attempt += 1) {
+            const { fps, quality, seconds, size, long: quiet } = attempts[attempt];
             const base = [
                 `fps=${fps}`,
                 `scale=${size}:${size}:force_original_aspect_ratio=decrease:flags=lanczos`,
@@ -192,7 +198,15 @@ async function videoToWebp(input, { ffmpeg = "ffmpeg" } = {}) {
 
             const buffer = await fs.promises.readFile(target);
             if (buffer.length <= MAX_BYTES) {
-                return { buffer, reduced: attempt > 0, seconds, size };
+                return { buffer, reduced: !quiet && attempt > 0, seconds, size };
+            }
+            if (long && attempt === LONG_ATTEMPTS.length - 1) {
+                const { delay } = await require("sharp")(buffer, { animated: true }).metadata();
+                const length = delay.reduce((total, ms) => total + ms, 0) / 1000;
+                const fits = Math.floor(length * MAX_BYTES / buffer.length * 0.9);
+                if (fits >= VIDEO_MAX_SECONDS) {
+                    attempts.splice(attempt + 1, 0, { fps, quality, size, seconds: fits });
+                }
             }
         }
         throw new Error("The sticker is too large even at the lowest settings.");

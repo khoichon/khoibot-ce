@@ -49,6 +49,8 @@ const CATEGORIES = [
         level: "all",
         commands: [
             { name: "translate", level: "all" },
+            { name: "chineseify", level: "all" },
+            { name: "littranslate", level: "all" },
             { name: "tts", level: "all" },
             { name: "ttssearch", level: "all" },
             { name: "ts", level: "all" },
@@ -151,6 +153,7 @@ const CATEGORIES = [
             { name: "antiban", level: "trusted" },
             { name: "messagedelay", level: "trusted" },
             { name: "messagecooldown", level: "trusted" },
+            { name: "groupcooldown", level: "trusted" },
             { name: "bot", level: "trusted" },
             { name: "lockdown", level: "trusted" },
         ],
@@ -244,6 +247,14 @@ const DETAILS = {
         about: "Translates some text into the language you pick.",
         usage: ["translate <language> <text>", "translate <language> (as a reply to a message)"],
     },
+    chineseify: {
+        about: "Writes your text in Chinese characters that sound like it. The AI does it, and a built in sound table takes over if the AI fails. Add -ai or -table at the end to pick one yourself.",
+        usage: ["chineseify <text> [-ai|-table]", "chineseify (as a reply to a message)"],
+    },
+    littranslate: {
+        about: "Turns Chinese characters into pinyin with tone marks.",
+        usage: ["littranslate <chinese text>", "littranslate (as a reply to a message)"],
+    },
     tts: {
         about: "Reads text out loud as a voice note with Fish Audio. Pick an accent or language first if you want, otherwise it works out the language itself. Add -local at the end to use the voice on the bot's machine instead, or -nolocal to use Fish Audio when the default has been set to local.",
         usage: ["tts [accent, language or voice id] <text> [-local|-nolocal]", "tts listaccents (shows every accent and voice number you can use)", "tts setdefault <local|nolocal> (trusted only, picks which voices are used when you give no flag)", "tts ja <english text> (english said with a japanese accent, the english is turned into katakana first)", "tts hi <english text> (english said with an indian accent, it is respelled in devanagari first. works the same for ko ch ru ar te ta ml kn gu mr)", "tts es <english text> -translate (the same for es fr de it pt nl id tr vi, these need -translate because they use the normal alphabet)", "tts hi <text> -asis (reads the text as it is with the local piper voice)", "tts (as a reply to a message)"],
@@ -305,8 +316,8 @@ const DETAILS = {
         usage: ["wiki <query>"],
     },
     sticker: {
-        about: "Turns an image into a sticker, or a video or gif into an animated one. Add 2 to 8 images with sticker add and finish with sticker done for a slideshow.",
-        usage: ["sticker", "sticker add", "sticker done", "sticker cancel"],
+        about: "Turns an image into a sticker, or a video or gif into an animated one. Add -long to keep up to 20 seconds of a video at lower quality. Add 2 to 8 images with sticker add and finish with sticker done for a slideshow.",
+        usage: ["sticker", "sticker -long", "sticker add", "sticker done", "sticker cancel"],
     },
     weather: {
         about: "Shows the weather for a place. Add forecast 7 for the next 7 days, or forecast 24 for the next 24 hours.",
@@ -469,11 +480,11 @@ const DETAILS = {
         usage: ["warn <@user|number> <reason>"],
     },
     modlog: {
-        about: "Lists the warnings and mutes in the group, or one person's.",
+        about: "Lists who has warnings or a shush. Add a person to see every moderation action on them.",
         usage: ["modlog", "modlog <@user|number>"],
     },
     warnings: {
-        about: "Same as modlog, but the list also shows the reason for each warning. Add a person to see just theirs.",
+        about: "Lists warnings with the reason, who gave it and when. Add a person to see just theirs.",
         usage: ["warnings", "warnings <@user|number>"],
     },
     unwarn: {
@@ -537,7 +548,7 @@ const DETAILS = {
         usage: ["special addmember <number>", "special forceban <add|remove|list> [number]", "special sendmessage <group id|name> <message>", "special resetaimodel [model]"],
     },
     blacklist: {
-        about: "Trusted only. A blacklisted number gets removed as soon as they join a group the bot is admin in.",
+        about: "Trusted only. Each group has its own blacklist, and a number on it gets kicked as soon as they join that group (the bot has to be admin). Run it in the group you mean.",
         usage: ["blacklist list", "blacklist add <number>", "blacklist remove <number>"],
     },
     antiban: {
@@ -545,19 +556,23 @@ const DETAILS = {
         usage: ["antiban", "antiban banrisk", "antiban reset"],
     },
     messagedelay: {
-        about: "Changes how long the bot waits before sending a message.",
-        usage: ["messagedelay set <min> <max>", "messagedelay reset"],
+        about: "Changes how long the bot waits before sending a message. The switch gap is the extra wait when the next message is for a different chat than the last one.",
+        usage: ["messagedelay set <min> <max>", "messagedelay reset", "messagedelay switch <min> <max>", "messagedelay switch off", "messagedelay switch reset"],
     },
     messagecooldown: {
         about: "Changes how long people wait between commands.",
         usage: ["messagecooldown <normal> <heavy>", "messagecooldown <on|off>"],
+    },
+    groupcooldown: {
+        about: "Gives this group its own command cooldown instead of the normal one from messagecooldown.",
+        usage: ["groupcooldown <normal> <heavy>", "groupcooldown off", "groupcooldown reset"],
     },
     bot: {
         about: "Stops or resumes all sending from the bot.",
         usage: ["bot on", "bot off"],
     },
     lockdown: {
-        about: "Holds the ban risk at 100 and ignores everyone who isn't trusted. Trusted users can still use every command. Easter eggs and welcome messages are off, moderation keeps running, and the casino stays closed for a week after it ends.",
+        about: "Holds the ban risk at 100 and ignores everyone who isn't trusted. Trusted users can still use everything except !shush, !mute and !warn, which are paused along with scheduled mutes and automatic warnings. A group that's already muted stays muted (a timed mute can still run out), but anyone who's shushed can talk until it ends. Easter eggs and welcome messages are off, and the casino stays closed for a week after it ends.",
         usage: ["lockdown", "lockdown on", "lockdown off"],
     },
     ytinfo: {

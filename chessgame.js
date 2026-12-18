@@ -175,7 +175,7 @@ function playText(chess, text) {
 
 const PIECE_NAMES = { p: "pawn", n: "knight", b: "bishop", r: "rook", q: "queen", k: "king" };
 
-function create({ gameAllowed, canStartGame, armTimer, clearGameTimers, tag, limitedHint, maxHints, GameMap = Map }) {
+function create({ gameAllowed, canStartGame, armTimer, armAfterSend, clearGameTimers, tag, limitedHint, maxHints, GameMap = Map }) {
     const chessGames = new GameMap();
     const hintingNow = new WeakSet();
 
@@ -213,6 +213,11 @@ function create({ gameAllowed, canStartGame, armTimer, clearGameTimers, tag, lim
             undefined,
             "idleTimeout"
         );
+    }
+
+    function idleAfter(sock, chatId, game, send) {
+        game.lastMoveAt = Date.now();
+        return armAfterSend(chessGames, chatId, game, "idleTimeout", send, () => armIdle(sock, chatId, game));
     }
 
     async function sendBoard(sock, chatId, game, caption, mentions) {
@@ -353,16 +358,15 @@ function create({ gameAllowed, canStartGame, armTimer, clearGameTimers, tag, lim
             return;
         }
 
-        armIdle(sock, chatId, game);
         const played = humanSan ? `You played ${humanSan}, I played ${botMove.san}.` : `I opened with ${botMove.san}.`;
         const human = game.players[1 - side];
-        await sendBoard(
+        await idleAfter(sock, chatId, game, () => sendBoard(
             sock,
             chatId,
             game,
             `${played}\n${turnText(game)}`,
             human ? [human] : []
-        );
+        ));
     }
 
 
@@ -401,21 +405,20 @@ function create({ gameAllowed, canStartGame, armTimer, clearGameTimers, tag, lim
             return true;
         }
 
-        armIdle(sock, chatId, game);
-
         if (game.vsBot) {
+            armIdle(sock, chatId, game);
             await botTurn(sock, chatId, game, attempt.move.san);
             return true;
         }
 
         const next = game.chess.turn() === "w" ? 0 : 1;
-        await sendBoard(
+        await idleAfter(sock, chatId, game, () => sendBoard(
             sock,
             chatId,
             game,
             `${attempt.move.san}\n${turnText(game)}`,
             mentionsFor(game, next)
-        );
+        ));
         return true;
     }
 
@@ -453,25 +456,24 @@ function create({ gameAllowed, canStartGame, armTimer, clearGameTimers, tag, lim
             idleTimeout: null
         };
         chessGames.set(chatId, game);
-        armIdle(sock, chatId, game);
 
         if (human === 1) {
             // the bot is white so it goes first
-            await sock.sendMessage(chatId, {
+            await idleAfter(sock, chatId, game, () => sock.sendMessage(chatId, {
                 text: `${tag(senderJid)} is playing the black pieces against me (${level}). I'll start.`,
                 mentions: [senderJid]
-            });
+            }));
             await botTurn(sock, chatId, game, null);
             return;
         }
 
-        await sendBoard(
+        await idleAfter(sock, chatId, game, () => sendBoard(
             sock,
             chatId,
             game,
             `${tag(senderJid)} is playing white against me (${level}). Send your move, like e4 or Nf3.`,
             [senderJid]
-        );
+        ));
     }
 
     async function handleChess(sock, msg, ctx) {
@@ -590,14 +592,13 @@ function create({ gameAllowed, canStartGame, armTimer, clearGameTimers, tag, lim
             game.last = null;
             game.drawOffer = null;
             clearGameTimers(game);
-            armIdle(sock, chatId, game);
-            await sendBoard(
+            await idleAfter(sock, chatId, game, () => sendBoard(
                 sock,
                 chatId,
                 game,
                 `${nameOf(game, 0)} plays white and ${nameOf(game, 1)} plays black.\n${turnText(game)}\nSend moves like e4, Nf3 or O-O.`,
                 mentionsFor(game, 0, 1)
-            );
+            ));
             return;
         }
 
@@ -652,10 +653,13 @@ function create({ gameAllowed, canStartGame, armTimer, clearGameTimers, tag, lim
             idleTimeout: null
         };
         chessGames.set(chatId, lobby);
-        armTimer(sock, chessGames, chatId, lobby, LOBBY_MS, "Nobody joined, so the chess lobby closed.");
-        await sock.sendMessage(chatId, {
+        await armAfterSend(chessGames, chatId, lobby, "timeout", () => sock.sendMessage(chatId, {
             text: `${tag(senderJid)} wants to play chess. Send ${commandPrefix}chess join to play them, or play the bot yourself with ${commandPrefix}chess ai.`,
             mentions: [senderJid]
+        }), () => {
+            if (lobby.status === "lobby") {
+                armTimer(sock, chessGames, chatId, lobby, LOBBY_MS, "Nobody joined, so the chess lobby closed.");
+            }
         });
     }
 
