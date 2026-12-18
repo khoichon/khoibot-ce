@@ -61,6 +61,7 @@ function defaultGroupSettings() {
         enablehelpmenu: false,
         // when this is on only trusted people and group admins can use the bot, off until a mod turns it on
         trustedonly: false,
+        groupcooldown: null,
         // !ai imagine is off in every chat until a trusted user turns it on
         aiImagine: true,
         // deletes messages with links in them
@@ -206,6 +207,14 @@ function normalizeGroupSettings(raw) {
     }
 
     settings.trustedonly = coerceBoolean(raw.trustedonly, false);
+
+    const cooldown = raw.groupcooldown;
+    settings.groupcooldown = null;
+    if (cooldown?.on === false) {
+        settings.groupcooldown = { on: false };
+    } else if ([cooldown?.normal, cooldown?.heavy].every(seconds => Number.isFinite(seconds) && seconds >= 0 && seconds <= 600)) {
+        settings.groupcooldown = { normal: cooldown.normal, heavy: cooldown.heavy };
+    }
 
     settings.aiImagine =
         coerceBoolean(raw.aiImagine, false);

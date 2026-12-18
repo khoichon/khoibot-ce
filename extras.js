@@ -14,6 +14,8 @@ const { keepBrokenCopy } = require("./backup.js");
 
 const { getText, reply, recentKeys } = require("./utils.js");
 const eggs = require("./eggs.js");
+const lockdown = require("./lockdown.js");
+const { hasSlur } = require("./moderation.js");
 const { log, nameFor, mediaLabel } = require("./logging.js");
 const aitools = require("./aitools.js");
 const animation = require("./animation.js");
@@ -50,10 +52,10 @@ let state = {
     userMutes: [],
     // { chatId, ids, jid, times } for !warn, times is when each warning was given and jid is who got warned so the bot can tag them
     warns: [],
+    modLog: [],
     // phone numbers added with !special forceban, the ones from FORCE_BANNED in .env arent kept here
     forceBans: [],
-    // phone numbers added with !blacklist, get removed as soon as they join a group
-    blacklist: [],
+    blacklist: {},
     // each persons saved !tscss style
     ttscss: {}
 };
@@ -72,7 +74,13 @@ function loadState() {
                 );
             }
             if (Array.isArray(saved.forceBans)) { state.forceBans = [...new Set(saved.forceBans.map(cleanNumber).filter(Boolean))]; }
-            if (Array.isArray(saved.blacklist)) { state.blacklist = [...new Set(saved.blacklist.map(cleanNumber).filter(Boolean))]; }
+            if (saved.blacklist && typeof saved.blacklist === "object" && !Array.isArray(saved.blacklist)) {
+                for (const [groupId, numbers] of Object.entries(saved.blacklist)) {
+                    if (!groupId.endsWith("@g.us") || !Array.isArray(numbers)) { continue; }
+                    const clean = [...new Set(numbers.map(cleanNumber).filter(Boolean))];
+                    if (clean.length) { state.blacklist[groupId] = clean; }
+                }
+            }
             if (saved.ttscss && typeof saved.ttscss === "object") {
                 for (const [user, style] of Object.entries(saved.ttscss)) {
                     const clean = cleanTtscssStyle(style);
@@ -83,6 +91,9 @@ function loadState() {
             if (Array.isArray(saved.bans)) { state.bans = saved.bans.filter(ban => ban && typeof ban.chatId === "string" && Array.isArray(ban.ids) && (ban.until === null || typeof ban.until === "number")); }
             if (Array.isArray(saved.userMutes)) { state.userMutes = saved.userMutes.filter(mute => mute && typeof mute.chatId === "string" && typeof mute.jid === "string" && Array.isArray(mute.ids) && typeof mute.reason === "string" && (mute.until === null || typeof mute.until === "number")); }
 if (Array.isArray(saved.warns)) { state.warns = saved.warns.filter(entry => entry && typeof entry.chatId === "string" && typeof entry.jid === "string" && Array.isArray(entry.ids) && Array.isArray(entry.times) && entry.chatId !== "*"); }
+            state.modLog = Array.isArray(saved.modLog)
+                ? saved.modLog.filter(entry => entry && typeof entry.chatId === "string" && typeof entry.action === "string" && typeof entry.at === "number")
+                : oldHistory();
         }
     } catch (error) {
         if (error.code !== "ENOENT") {
@@ -90,6 +101,24 @@ if (Array.isArray(saved.warns)) { state.warns = saved.warns.filter(entry => entr
             log.error("extras", "Could not read extras-state.json, starting fresh:", error);
         }
     }
+}
+
+function oldHistory() {
+    const warned = state.warns.flatMap(entry => entry.times.map(at => ({ chatId: entry.chatId, ids: entry.ids, action: "warned", by: "unknown", at, note: entry.reasons?.[at] })));
+    const shushed = state.userMutes.filter(mute => mute.at).map(mute => ({ chatId: mute.chatId, ids: mute.ids, action: "shushed", by: mute.by ? "unknown" : "the bot", at: mute.at, note: mute.reason }));
+    return [...warned, ...shushed].sort((a, b) => a.at - b.at);
+}
+
+const MAX_LOG_KEPT = 3000;
+
+function logAction(chatId, ids, action, by, note) {
+    state.modLog.push({ chatId, ids, action, by: by || "the bot", at: Date.now(), note });
+    state.modLog = state.modLog.slice(-MAX_LOG_KEPT);
+    saveState();
+}
+
+function actorName(msg) {
+    return msg.pushName || "unknown";
 }
 
 // Write to a temp file first so a crash cant leave half a file behind.
@@ -430,6 +459,62 @@ async function handleTranslate(sock, msg, { text, commandPrefix }) {
 }
 
 
+async function handleChineseify(sock, msg, { text, commandPrefix }) {
+    let input = argsOf(text);
+    const flags = new Set();
+    for (let match; (match = /(^|\s)-(ai|table)$/i.exec(input));) {
+        flags.add(match[2].toLowerCase());
+        input = input.slice(0, match.index).trimEnd();
+    }
+    if (flags.size > 1) {
+        await reply(sock, msg, "Pick either -ai or -table, not both.");
+        return;
+    }
+
+    input = input || quotedText(msg);
+    if (!input) {
+        await reply(sock, msg, `Usage: ${commandPrefix}chineseify <text> [-ai|-table]\nAlternatively, reply to a message with ${commandPrefix}chineseify.`);
+        return;
+    }
+    if (input.length > 500) {
+        await reply(sock, msg, "That text is too long (500 characters maximum).");
+        return;
+    }
+    if (!/[a-z]/i.test(input)) {
+        await reply(sock, msg, "There are no English letters in that to chineseify.");
+        return;
+    }
+
+    const said = await aitools.chineseify(input, [...flags][0]);
+    await reply(sock, msg, said ?? "The AI couldn't do that one. Try again, or use -table.");
+}
+
+
+async function handleLittranslate(sock, msg, { text, commandPrefix }) {
+    const input = argsOf(text) || quotedText(msg);
+    if (!input) {
+        await reply(sock, msg, `Usage: ${commandPrefix}littranslate <chinese text>\nAlternatively, reply to a message with ${commandPrefix}littranslate.`);
+        return;
+    }
+    if (input.length > 500) {
+        await reply(sock, msg, "That text is too long (500 characters maximum).");
+        return;
+    }
+    if (!/\p{Script=Han}/u.test(input)) {
+        await reply(sock, msg, "There's no Chinese in that to turn into pinyin.");
+        return;
+    }
+
+    const { pinyin } = require("pinyin-pro");
+    const said = input.replace(/\p{Script=Han}+/gu, (run, at) => {
+        const before = /[\p{L}\p{N}]$/u.test(input.slice(0, at)) ? " " : "";
+        const after = /^[\p{L}\p{N}]/u.test(input.slice(at + run.length)) ? " " : "";
+        return before + pinyin(run) + after;
+    });
+    await reply(sock, msg, said);
+}
+
+
 // ============================================================
 // Stickers
 // ============================================================
@@ -637,12 +722,13 @@ function wantsAnimatedSticker(msg, text) {
 async function handleSticker(sock, msg, { text, commandPrefix }) {
     const usage = [
         `Images: reply to one with ${commandPrefix}sticker, or send it with ${commandPrefix}sticker as the caption.`,
-        `Videos and GIFs: the same, and it comes back as an animated sticker.`,
+        `Videos and GIFs: the same, and it comes back as an animated sticker. Add -long to keep up to 20 seconds.`,
         `Slideshow: use ${commandPrefix}sticker add on 2 to ${SLIDESHOW_MAX_IMAGES} images or stickers (reply to each, or send an image with it as the caption), then ${commandPrefix}sticker done. Use ${commandPrefix}sticker cancel to start over.`,
         `Animated text: ${commandPrefix}ts <text> -anim <${animation.STYLES.join("|")}>`
     ].join("\n");
 
     const action = argsOf(text).split(/\s+/)[0].toLowerCase();
+    const long = /(^|\s)-long(\s|$)/i.test(argsOf(text));
     const sessionKey = `${msg.key.remoteJid}|${msg.key.participant || msg.key.remoteJid}`;
 
     try {
@@ -709,7 +795,7 @@ async function handleSticker(sock, msg, { text, commandPrefix }) {
         const sound = soundsticker.soundStickersEnabled();
         const { buffer, reduced, size, audio } = await animation.exclusive(async () => {
             const video = await download(sock, media);
-            const made = await animation.videoToWebp(video);
+            const made = await animation.videoToWebp(video, { long });
             return { ...made, audio: sound ? await animation.videoToOpus(video, made.seconds) : null };
         });
         let sent = false;
@@ -1560,7 +1646,7 @@ async function runRules() {
     try {
         const { date, time } = nowParts();
         for (const rule of [...state.rules]) {
-            if (rule.time !== time || rule.lastFired === date) {
+            if (rule.time !== time || rule.lastFired === date || (rule.action === "mute" && lockdown.active())) {
                 continue;
             }
 
@@ -1700,7 +1786,7 @@ async function handleMuteChat(sock, msg, { chatId, text, isGroup, trusted, group
     if (duration) {
         state.mutes.push({ chatId, until: Date.now() + duration });
     }
-    saveState();
+    logAction(chatId, null, muting ? "group muted" : "group unmuted", actorName(msg), duration ? `for ${describeDuration(duration)}` : "");
 
     if (!muting) {
         await reply(sock, msg, "The group has been unmuted. Everyone can send messages again.");
@@ -1745,7 +1831,7 @@ async function runMutes() {
 }
 
 function isUserMuted(chatId, jids) {
-    if (!extraCommandsEnabled() || state.userMutes.length === 0) {
+    if (!extraCommandsEnabled() || lockdown.active() || state.userMutes.length === 0) {
         return false;
     }
     const parts = jids.filter(Boolean).map(userPart);
@@ -1793,7 +1879,8 @@ async function handleMuteUser(sock, msg, ctx) {
     }
 
     const { target, words } = pickTarget(msg, text);
-    if (!target) {
+    const targets = muting ? [target].filter(Boolean) : pickTargets(msg, text);
+    if (!targets.length) {
         await reply(sock, msg, muting
             ? `Say who to shush: ${commandPrefix}shush [time] @user <reason>, or reply to them with ${commandPrefix}shush [time] <reason>.`
             : `Say who to unshush: ${commandPrefix}unshush @user, reply to them with ${commandPrefix}unshush, or ${commandPrefix}unshush <phone number>.`);
@@ -1801,11 +1888,35 @@ async function handleMuteUser(sock, msg, ctx) {
     }
 
     if (!muting) {
-        const ids = await idsFor(sock, chatId, target);
-        const before = state.userMutes.length;
-        state.userMutes = state.userMutes.filter(mute => !(mute.chatId === chatId && mute.ids.some(id => ids.includes(id))));
-        saveState();
-        await reply(sock, msg, state.userMutes.length !== before ? "Unshushed. Their messages won't be deleted anymore." : "That person isn't shushed.");
+        const seen = new Set();
+        const missed = [];
+        let unshushed = 0;
+        for (const wanted of targets) {
+            const ids = await idsFor(sock, chatId, wanted);
+            if (ids.some(id => seen.has(id))) {
+                continue;
+            }
+            const removed = state.userMutes.filter(mute => mute.chatId === chatId && mute.ids.some(id => ids.includes(id)));
+            const known = [...new Set([...ids, ...removed.flatMap(mute => mute.ids)])];
+            known.forEach(id => seen.add(id));
+            if (!removed.length) {
+                missed.push(wanted);
+                continue;
+            }
+            state.userMutes = state.userMutes.filter(mute => !removed.includes(mute));
+            logAction(chatId, known, "unshushed", actorName(msg));
+            unshushed += 1;
+        }
+        if (!unshushed) {
+            await reply(sock, msg, missed.length > 1 ? "None of them are shushed." : "That person isn't shushed.");
+        } else if (!missed.length) {
+            await reply(sock, msg, "Unshushed. Their messages won't be deleted anymore.");
+        } else {
+            await sock.sendMessage(chatId, {
+                text: `Unshushed, but I couldn't find a shush for ${nameList(missed.map(jid => `@${userPart(jid)}`))}. If I'm still deleting their messages, reply to one of them with ${commandPrefix}unshush.`,
+                mentions: missed
+            }, { quoted: msg });
+        }
         return;
     }
 
@@ -1848,9 +1959,9 @@ async function handleMuteUser(sock, msg, ctx) {
 
     state.userMutes = state.userMutes.filter(mute => !(mute.chatId === chatId && mute.ids.some(id => ids.includes(id))));
     state.userMutes.push({ chatId, ids, jid: member.id, until: duration ? Date.now() + duration : null, reason, by: senderJid, at: Date.now() });
-    saveState();
 
     const how = duration ? ` for ${describeDuration(duration)}` : "";
+    logAction(chatId, ids, "shushed", actorName(msg), `${reason}${how && `,${how}`}`);
     await sock.sendMessage(chatId, {
         text: `@${userPart(member.id)} has been shushed${how}. I'll delete their messages until then.\nReason: ${reason}`,
         mentions: [member.id]
@@ -1910,7 +2021,7 @@ function isBanned(chatId, jids) {
 // force banned numbers come from FORCE_BANNED in .env or from !special forceban, and they count in every chat
 // keeps just the digits and gives back null if it doesnt look like a phone number (7 to 15 digits)
 function cleanNumber(input) {
-    const digits = String(input || "").replace(/[+\s-]/g, "");
+    const digits = String(input || "").replace(/[+\s\p{Pd}\p{Cf}]/gu, "");
     return /^\d{7,15}$/.test(digits) ? digits : null;
 }
 
@@ -1934,36 +2045,40 @@ function isForceBanned(jids) {
     });
 }
 
-function isBlacklisted(jids) {
-    if (!state.blacklist.length) return false;
+function isBlacklisted(groupId, jids) {
+    const list = state.blacklist[groupId];
+    if (!list || !list.length) return false;
     return (jids || []).some(jid => {
         const number = userPart(jid);
-        return number && state.blacklist.includes(number);
+        return number && list.includes(number);
     });
 }
 
-function blacklistCommand(args) {
-    const usage = "Usage: !blacklist <add|remove|list> [number]. The number needs the country code and digits only, for example 6512345678.";
+function blacklistCommand(groupId, args) {
+    if (!String(groupId || "").endsWith("@g.us")) return "Run this in the group you want to blacklist someone in, every group has its own list.";
+    const usage = "Usage: !blacklist <add|remove|list> [number]. Use the country code and digits only, like 6512345678.";
     const action = String(args[0] || "").toLowerCase();
+    const list = state.blacklist[groupId] || [];
     if (action === "list") {
-        return state.blacklist.length
-            ? `Blacklisted numbers:\n${state.blacklist.join("\n")}`
-            : "Nobody is blacklisted.";
+        return list.length
+            ? `Blacklisted in this group:\n${list.join("\n")}`
+            : "Nobody's blacklisted in this group.";
     }
     if (action !== "add" && action !== "remove") return usage;
     const number = cleanNumber(args.slice(1).join("").replace(/@/g, ""));
     if (!number) return usage;
     if (action === "add") {
-        if (state.blacklist.includes(number)) return `${number} is already blacklisted.`;
+        if (list.includes(number)) return `${number} is already blacklisted here.`;
         if ((getTrusted() || []).some(id => userPart(id) === number)) return "Trusted users can't be blacklisted.";
-        state.blacklist.push(number);
+        state.blacklist[groupId] = [...list, number];
         saveState();
-        return `Blacklisted ${number}. They get removed as soon as they join a group where the bot is admin.`;
+        return `Blacklisted ${number} in this group. They get kicked as soon as they join, as long as I'm admin.`;
     }
-    if (!state.blacklist.includes(number)) return `${number} is not blacklisted.`;
-    state.blacklist = state.blacklist.filter(n => n !== number);
+    if (!list.includes(number)) return `${number} isn't blacklisted here.`;
+    const left = list.filter(n => n !== number);
+    if (left.length) { state.blacklist[groupId] = left; } else { delete state.blacklist[groupId]; }
     saveState();
-    return `Removed ${number} from the blacklist.`;
+    return `Took ${number} off this group's blacklist.`;
 }
 
 function forceBanCommand(args) {
@@ -2093,18 +2208,20 @@ async function handleBan(sock, msg, { chatId, text, isGroup, trusted, groupAdmin
     }
 
     // drop any older ban for the same person, a new one replaces it
-    const before = state.bans.length;
-    state.bans = state.bans.filter(ban => !(ban.chatId === chatId && ban.ids.some(id => ids.includes(id))));
-    const wasBanned = state.bans.length !== before;
+    const oldBans = state.bans.filter(ban => ban.chatId === chatId && ban.ids.some(id => ids.includes(id)));
+    state.bans = state.bans.filter(ban => !oldBans.includes(ban));
+    const wasBanned = oldBans.length > 0;
 
     if (!banning) {
-        saveState();
+        if (wasBanned) {
+            logAction(chatId, [...new Set([...ids, ...oldBans.flatMap(ban => ban.ids)])], "unbanned", actorName(msg));
+        }
         await reply(sock, msg, wasBanned ? "Unbanned. The bot will listen to them again." : "That person isn't banned.");
         return;
     }
 
     state.bans.push({ chatId, ids, until: duration ? Date.now() + duration : null, jid: target });
-    saveState();
+    logAction(chatId, ids, "banned", actorName(msg), duration ? `for ${describeDuration(duration)}` : "");
 
     await reply(sock, msg, duration
         ? `Banned from using the bot for ${describeDuration(duration)}.`
@@ -2182,6 +2299,7 @@ async function handleExecute(sock, msg, { chatId, text, isGroup, trusted, groupA
         await reply(sock, msg, "I couldn't remove them. Make sure I'm a group administrator and they aren't one too.");
         return;
     }
+    logAction(chatId, idsOfMember(member), "executed", actorName(msg));
 
     // tagging them makes whatsapp show their name
     await sock.sendMessage(chatId, {
@@ -2386,15 +2504,23 @@ async function handleDelete(sock, msg, { chatId, text, isGroup, trusted, groupAd
     }
 
     let failed = 0;
+    const deleted = new Map();
     for (const key of targets) {
         try {
             await sock.sendMessage(chatId, { delete: key });
+            if (!key.fromMe && key.participant) {
+                const who = userPart(key.participant);
+                deleted.set(who, (deleted.get(who) || 0) + 1);
+            }
         } catch (error) {
             failed++;
             log.error("extras", "Could not delete a message:", error);
         }
         // slow and steady so whatsapp doesnt get annoyed
         await sleep(DELETE_GAP_MS);
+    }
+    for (const [who, amount] of deleted) {
+        logAction(chatId, await idsFor(sock, chatId, who), "deleted", actorName(msg), `${amount} message${amount === 1 ? "" : "s"}`);
     }
     if (failed) {
         await reply(sock, msg, `I couldn't delete ${failed} of them.`);
@@ -2473,10 +2599,10 @@ function cleanWarns() {
     for (const entry of state.warns) {
         entry.times = liveWarnings(entry, entry.chatId);
         // reasons only matter for warnings that are still around
-        if (entry.reasons) {
-            for (const time of Object.keys(entry.reasons)) {
+        for (const saved of [entry.reasons, entry.by]) {
+            for (const time of Object.keys(saved || {})) {
                 if (!entry.times.includes(Number(time))) {
-                    delete entry.reasons[time];
+                    delete saved[time];
                 }
             }
         }
@@ -2547,7 +2673,11 @@ async function warnGuard(sock, msg, { chatId, isGroup, trusted, groupAdmin }, { 
 
 // records a warning and does whatever the group set for the limit (kick, ban or just saying so).
 // !warn and the automatic curse warnings both use this so they always behave the same
-async function giveWarning(sock, chatId, member, ids, reason, isStaff, amount = 1) {
+async function giveWarning(sock, chatId, member, ids, reason, isStaff, amount = 1, by = "the bot") {
+    if (lockdown.active()) {
+        return;
+    }
+
     let entry = warnEntryFor(chatId, ids);
     if (!entry) {
         entry = { chatId: scopeOf(chatId), ids, jid: member.id, times: [] };
@@ -2559,6 +2689,10 @@ async function giveWarning(sock, chatId, member, ids, reason, isStaff, amount = 
     const now = Date.now();
     const added = Array.from({ length: amount }, (_, index) => now + index);
     entry.times = [...liveWarnings(entry, chatId), ...added];
+    entry.by = { ...entry.by };
+    for (const time of added) {
+        entry.by[time] = by;
+    }
     // remember why, keyed by the time so it stays matched up when old warnings expire
     if (reason) {
         entry.reasons = { ...entry.reasons };
@@ -2568,7 +2702,7 @@ async function giveWarning(sock, chatId, member, ids, reason, isStaff, amount = 
     }
     // save the warning first so a failed kick doesnt lose it
     cleanWarns();
-    saveState();
+    logAction(scopeOf(chatId), ids, "warned", by, amount > 1 ? `${amount} times, ${reason}` : reason);
 
     const count = entry.times.length;
     const limit = getGroupSetting(chatId, "warnlimit");
@@ -2589,6 +2723,7 @@ async function giveWarning(sock, chatId, member, ids, reason, isStaff, amount = 
     const done = [];
     let kickFailed = false;
     let muteFailed = false;
+    let pausedNote = "";
 
     if (actions.includes("kick")) {
         try {
@@ -2598,6 +2733,7 @@ async function giveWarning(sock, chatId, member, ids, reason, isStaff, amount = 
                 throw new Error(`status ${status}`);
             }
             done.push("removed from the group");
+            logAction(chatId, ids, "executed", null, "warning limit");
         } catch (error) {
             log.error("extras", "Could not remove the member after their warnings:", error);
             kickFailed = true;
@@ -2610,14 +2746,19 @@ async function giveWarning(sock, chatId, member, ids, reason, isStaff, amount = 
         state.bans = state.bans.filter(ban => !(ban.chatId === chatId && ban.ids.some(id => ids.includes(id))));
         state.bans.push({ chatId, ids, until: duration ? Date.now() + duration : null, jid: member.id });
         done.push(`banned from using the bot${duration ? ` for ${describeDuration(duration)}` : ""}`);
+        logAction(chatId, ids, "banned", null, "warning limit");
     }
 
     if (actions.includes("shush")) {
-        if (await botIsAdmin(sock, chatId)) {
+        const canShush = await botIsAdmin(sock, chatId);
+        if (lockdown.active()) {
+            pausedNote = " I didn't shush them because lockdown is on.";
+        } else if (canShush) {
             const duration = getGroupSetting(chatId, "warnbanduration");
             state.userMutes = state.userMutes.filter(mute => !(mute.chatId === chatId && mute.ids.some(id => ids.includes(id))));
             state.userMutes.push({ chatId, ids, jid: member.id, until: duration ? Date.now() + duration : null, reason: `Reached the warning limit (${count}/${limit})`, by: null, at: Date.now() });
             done.push(`shushed${duration ? ` for ${describeDuration(duration)}` : ""}`);
+            logAction(chatId, ids, "shushed", null, "warning limit");
         } else {
             muteFailed = true;
         }
@@ -2625,13 +2766,13 @@ async function giveWarning(sock, chatId, member, ids, reason, isStaff, amount = 
 
     // nothing to do at the limit, so just say they got there
     if (!done.length && !kickFailed && !muteFailed) {
-        await say(`${tag} has reached ${count}/${limit} warnings.`);
+        await say(`${tag} has reached ${count}/${limit} warnings.${pausedNote}`);
         return;
     }
 
     // the kick or the mute was the only action and it failed, so nothing happened yet. the next warning tries it again
     if (!done.length) {
-        await say(`${tag} has reached ${count}/${limit} warnings, but I couldn't ${kickFailed ? "remove them" : "shush them"}. Make sure I'm a group administrator.`);
+        await say(`${tag} has reached ${count}/${limit} warnings, but I couldn't ${kickFailed ? "remove them" : "shush them"}. Make sure I'm a group administrator.${pausedNote}`);
         return;
     }
 
@@ -2640,9 +2781,9 @@ async function giveWarning(sock, chatId, member, ids, reason, isStaff, amount = 
     const result = done.join(" and ");
     const problem = kickFailed ? "remove them from the group" : muteFailed ? "shush them" : "";
     if (problem) {
-        await say(`${tag} has been warned${times} (${count}/${limit}) and ${result}, but I couldn't ${problem}. Make sure I'm a group administrator.`);
+        await say(`${tag} has been warned${times} (${count}/${limit}) and ${result}, but I couldn't ${problem}. Make sure I'm a group administrator.${pausedNote}`);
     } else {
-        await say(`${tag} has been warned${times} (${count}/${limit})${done.length > 1 ? "," : " and"} ${result}.`);
+        await say(`${tag} has been warned${times} (${count}/${limit})${done.length > 1 ? "," : " and"} ${result}.${pausedNote}`);
     }
 }
 
@@ -2699,7 +2840,7 @@ async function handleWarn(sock, msg, ctx) {
         return;
     }
 
-    await giveWarning(sock, chatId, member, ids, words.join(" ").trim(), memberTrusted || Boolean(member.admin), amount);
+    await giveWarning(sock, chatId, member, ids, words.join(" ").trim(), memberTrusted || Boolean(member.admin), amount, actorName(msg));
 }
 
 // ----------------------------------------------------
@@ -2734,7 +2875,7 @@ const curseCounts = new Map();
 async function curseDeleted(sock, msg, { chatId, senderJid }) {
     const { limit, minutes } = curseSettings(chatId);
     // 0 means off, and turning the warn commands off turns this off too
-    if (!limit || getGroupSetting(chatId, "warntoggle") === false) {
+    if (!limit || lockdown.active() || getGroupSetting(chatId, "warntoggle") === false) {
         return;
     }
 
@@ -2849,9 +2990,10 @@ async function spamCheck(sock, msg, { chatId, senderJid, trusted, groupAdmin }) 
     }
     log.info("mod", `Antispam: ${botIsAdminNow ? "deleted" : "could not delete (bot is not an admin)"} ${flood.length} messages from ${msg.pushName || senderJid}`);
 
-    if (now - entry.actedAt < SPAM_ACTION_GAP_MS) {
+    if (now - entry.actedAt < SPAM_ACTION_GAP_MS || lockdown.active()) {
         return true;
     }
+    const lastActed = entry.actedAt;
     entry.actedAt = now;
 
     const action = getGroupSetting(chatId, "spamaction");
@@ -2860,6 +3002,10 @@ async function spamCheck(sock, msg, { chatId, senderJid, trusted, groupAdmin }) 
     }
 
     const member = await findMember(sock, chatId, senderJid);
+    if (lockdown.active()) {
+        entry.actedAt = lastActed;
+        return true;
+    }
     if (!member) {
         return true;
     }
@@ -2876,7 +3022,7 @@ async function spamCheck(sock, msg, { chatId, senderJid, trusted, groupAdmin }) 
         const duration = getGroupSetting(chatId, "spamduration");
         state.userMutes = state.userMutes.filter(mute => !(mute.chatId === chatId && mute.ids.some(id => ids.includes(id))));
         state.userMutes.push({ chatId, ids, jid: member.id, until: duration ? Date.now() + duration : null, reason: "Spamming", by: null, at: Date.now() });
-        saveState();
+        logAction(chatId, ids, "shushed", null, "spamming");
         await sock.sendMessage(chatId, {
             text: `@${userPart(member.id)} has been shushed${duration ? ` for ${describeDuration(duration)}` : ""} for spamming. I'll delete their messages until then.`,
             mentions: [member.id]
@@ -2915,7 +3061,7 @@ async function handleUnwarn(sock, msg, ctx) {
     if (numberAt !== -1) {
         const number = Number(words[numberAt + 1]);
         if (!Number.isInteger(number) || number < 1) {
-            await reply(sock, msg, `Give the warning number from ${commandPrefix}modlog @user, like ${commandPrefix}unwarn @user warnnumber 2.`);
+            await reply(sock, msg, `Give the warning number from ${commandPrefix}warnings @user, like ${commandPrefix}unwarn @user warnnumber 2.`);
             return;
         }
         if (number > live.length) {
@@ -2927,7 +3073,7 @@ async function handleUnwarn(sock, msg, ctx) {
         const reason = entry.reasons?.[removed] || "no reason given";
         entry.times = live.filter(time => time !== removed);
         cleanWarns();
-        saveState();
+        logAction(scopeOf(chatId), idsOfMember(member), "unwarned", actorName(msg), reason);
         await sock.sendMessage(chatId, {
             text: `Removed warning ${number} (${reason}) from ${tag}. They now have ${entry.times.length}/${getGroupSetting(chatId, "warnlimit")}.`,
             mentions: [member.id]
@@ -2936,14 +3082,65 @@ async function handleUnwarn(sock, msg, ctx) {
     }
 
     const all = words.some(word => word.toLowerCase() === "all");
+    const newest = entry.reasons?.[live.at(-1)];
     entry.times = all ? [] : live.slice(0, -1);
     cleanWarns();
-    saveState();
+    logAction(scopeOf(chatId), idsOfMember(member), "unwarned", actorName(msg), all ? "all warnings" : newest);
 
     const message = all
         ? `Cleared all warnings for ${tag}.`
         : `Removed a warning from ${tag}. They now have ${entry.times.length}/${getGroupSetting(chatId, "warnlimit")}.`;
     await sock.sendMessage(chatId, { text: message, mentions: [member.id] });
+}
+
+const MAX_LOG_SHOWN = 20;
+
+const ago = time => `${describeDuration(Date.now() - time)} ago`;
+const muteLine = mute => `${mute.reason} (${mute.until === null ? "until unshushed" : `${describeDuration(mute.until - Date.now())} left`})`;
+
+// oldest first. warnings from before reasons got saved just say so
+function warningLines(entry) {
+    return entry.times.map((time, index) => `${index + 1}. ${entry.reasons?.[time] || "no reason given"} (by ${entry.by?.[time] || "unknown"}, ${ago(time)})`);
+}
+
+async function pickedPerson(sock, chatId, target) {
+    const member = await findMember(sock, chatId, target);
+    const jid = member?.id || target;
+    return { jid, ids: member ? idsOfMember(member) : [userPart(target)], tag: `@${userPart(jid)}` };
+}
+
+function groupWarnings(chatId) {
+    return state.warns.filter(entry => entry.chatId === scopeOf(chatId) || entry.chatId === chatId);
+}
+
+async function handleWarnings(sock, msg, ctx) {
+    const { chatId, text } = ctx;
+    if (!(await warnGuard(sock, msg, ctx, { checkToggle: false }))) {
+        return;
+    }
+
+    cleanWarns();
+    const limit = getGroupSetting(chatId, "warnlimit");
+    const { target } = pickTarget(msg, text);
+
+    if (!target) {
+        const warned = groupWarnings(chatId);
+        if (!warned.length) {
+            await reply(sock, msg, "No warnings in this group.");
+            eggs.event("modlogempty", { sock, chatId, msg });
+            return;
+        }
+        const blocks = warned.map(entry => [`@${userPart(entry.jid)}: ${entry.times.length}/${limit}`, ...warningLines(entry)].join("\n"));
+        await sock.sendMessage(chatId, { text: blocks.join("\n"), mentions: warned.map(entry => entry.jid) });
+        return;
+    }
+
+    const { jid, ids, tag } = await pickedPerson(sock, chatId, target);
+    const entry = warnEntryFor(chatId, ids);
+    const message = entry
+        ? `${tag} has ${entry.times.length}/${limit} warnings:\n${warningLines(entry).join("\n")}`
+        : `${tag} has no warnings.`;
+    await sock.sendMessage(chatId, { text: message, mentions: [jid] });
 }
 
 async function handleModlog(sock, msg, ctx) {
@@ -2956,22 +3153,10 @@ async function handleModlog(sock, msg, ctx) {
     cleanUserMutes();
     const limit = getGroupSetting(chatId, "warnlimit");
     const { target } = pickTarget(msg, text);
-    const withReasons = text.trim().split(/\s+/)[0].toLowerCase() === "!warnings";
-
-    const warnLine = entry => {
-        const head = `@${userPart(entry.jid)}: ${entry.times.length}/${limit}`;
-        if (!withReasons) {
-            return head;
-        }
-        const reasons = entry.times.map((time, index) => `${index + 1}. ${entry.reasons?.[time] || "no reason given"} (${describeDuration(Date.now() - time)} ago)`);
-        return [head, ...reasons].join("\n");
-    };
-
-    const muteLine = mute => `${mute.reason} (${mute.until === null ? "until unshushed" : `${describeDuration(mute.until - Date.now())} left`})`;
 
     // no one picked means everyone in the group who has warnings or a mute
     if (!target) {
-        const warned = state.warns.filter(entry => entry.chatId === scopeOf(chatId) || entry.chatId === chatId);
+        const warned = groupWarnings(chatId);
         const muted = state.userMutes.filter(mute => mute.chatId === chatId);
         if (!warned.length && !muted.length) {
             await reply(sock, msg, "Nothing in the mod log for this group.");
@@ -2980,7 +3165,7 @@ async function handleModlog(sock, msg, ctx) {
         }
         const parts = [];
         if (warned.length) {
-            parts.push(`Warnings:\n${warned.map(warnLine).join("\n")}`);
+            parts.push(`Warnings:\n${warned.map(entry => `@${userPart(entry.jid)}: ${entry.times.length}/${limit}`).join("\n")}`);
         }
         if (muted.length) {
             parts.push(`Shushed:\n${muted.map(mute => `@${userPart(mute.jid)}: ${muteLine(mute)}`).join("\n")}`);
@@ -2992,34 +3177,25 @@ async function handleModlog(sock, msg, ctx) {
         return;
     }
 
-    const member = await findMember(sock, chatId, target);
-    if (!member) {
-        await reply(sock, msg, "I couldn't find that person in this group.");
-        return;
-    }
-
-    const ids = idsOfMember(member);
-    const entry = warnEntryFor(chatId, ids);
+    const { jid, ids, tag } = await pickedPerson(sock, chatId, target);
+    const here = state.modLog.filter(entry => entry.chatId === chatId || entry.chatId === scopeOf(chatId));
+    const theirs = here.filter(entry => entry.ids?.some(id => ids.includes(id)));
+    const history = theirs.length ? here.filter(entry => !entry.ids || theirs.includes(entry)) : [];
     const mute = state.userMutes.find(other => other.chatId === chatId && other.ids.some(id => ids.includes(id)));
-    const tag = `@${userPart(member.id)}`;
-    if (!entry && !mute) {
-        await sock.sendMessage(chatId, { text: `${tag} has no warnings and isn't shushed.`, mentions: [member.id] });
+
+    if (!history.length && !mute) {
+        await sock.sendMessage(chatId, { text: `Nothing in the mod log for ${tag}.`, mentions: [jid] });
         return;
     }
 
-    const parts = [];
-    if (entry) {
-        // oldest first. warnings from before reasons got saved just say so
-        const reasonLines = entry.times.map((time, index) => {
-            const reason = entry.reasons?.[time] || "no reason given";
-            return `${index + 1}. ${reason} (${describeDuration(Date.now() - time)} ago)`;
-        });
-        parts.push(`${tag} has ${entry.times.length}/${limit} warnings:\n${reasonLines.join("\n")}`);
+    const lines = history.slice(-MAX_LOG_SHOWN).map(entry => `${ago(entry.at)}: ${entry.action} by ${entry.by}${entry.note ? ` (${entry.note})` : ""}`);
+    if (history.length > MAX_LOG_SHOWN) {
+        lines.unshift(`(${history.length - MAX_LOG_SHOWN} older not shown)`);
     }
     if (mute) {
-        parts.push(`${tag} is shushed: ${muteLine(mute)}`);
+        lines.push(`Still shushed: ${muteLine(mute)}`);
     }
-    await sock.sendMessage(chatId, { text: parts.join("\n\n"), mentions: [member.id] });
+    await sock.sendMessage(chatId, { text: `Mod log for ${tag}:\n${lines.join("\n")}`, mentions: [jid] });
 }
 
 // ---------------------------------------------------------------------------
@@ -3191,7 +3367,8 @@ async function handleShip(sock, msg, { text, commandPrefix }) {
     const score = shipScore(first.key, second.key);
     const [, lines] = SHIP_LINES.find(([least]) => score >= least);
     const line = lines[Math.floor(Math.random() * lines.length)];
-    const blend = shipName(first.name, second.name);
+    const name = shipName(first.name, second.name);
+    const blend = hasSlur(name) ? "" : name;
     await sock.sendMessage(chatId, {
         text: `*${first.shown} + ${second.shown}${blend ? ` = ${blend}` : ""}*\nCompatibility: *${score}%*\n${line}`,
         mentions
@@ -3212,6 +3389,8 @@ const COMMANDS = {
     "!wiki": handleWiki,
     "!quote": handleQuote,
     "!translate": handleTranslate,
+    "!chineseify": handleChineseify,
+    "!littranslate": handleLittranslate,
     "!ts": handleTtsticker,
     "!tts": handleTts,
     "!tscss": handleTtscss,
@@ -3233,8 +3412,10 @@ const COMMANDS = {
     "!warn": handleWarn,
     "!unwarn": handleUnwarn,
     "!modlog": handleModlog,
-    "!warnings": handleModlog
+    "!warnings": handleWarnings
 };
+
+const PAUSED_IN_LOCKDOWN = new Set(["!shush", "!mute", "!warn"]);
 
 async function handleCommand(sock, msg, ctx) {
     if (!extraCommandsEnabled()) {
@@ -3249,6 +3430,10 @@ async function handleCommand(sock, msg, ctx) {
     // ttscss only exists when ENABLE_TTSCSS=1 is set
     if (name === "!tscss" && !ttscss.enabled()) {
         return false;
+    }
+
+    if (lockdown.active() && PAUSED_IN_LOCKDOWN.has(name)) {
+        return true;
     }
 
     await COMMANDS[name](sock, msg, ctx);

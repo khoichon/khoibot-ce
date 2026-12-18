@@ -1214,12 +1214,14 @@ async function startMathGame(sock, groupId, tournamentRound = null, level = null
 
     const game = { answer, question, startedAt: Date.now(), tournamentRound, level: chosen, durationMs: gameMs(groupId, mathTimeMs(chosen)) };
     activeMathGames.set(groupId, game);
-    scheduleMathTimeout(sock, groupId, game);
     log.info("games", `Starting ${chosen} math game in ${describeGroup(groupId)}: ${question} The answer is ${answer}`);
 
     try {
-        await sock.sendMessage(groupId, {
+        await armAfterSend(activeMathGames, groupId, game, "timeout", () => sock.sendMessage(groupId, {
             text: `Math (${chosen})\n${question}`
+        }), () => {
+            game.startedAt = Date.now();
+            scheduleMathTimeout(sock, groupId, game);
         });
     } catch (error) {
         if (activeMathGames.get(groupId) === game) {
@@ -1514,6 +1516,18 @@ function armTimer(sock, games, groupId, game, ms, message, revealAnswer, key = "
         }
     }, ms);
     game[key].unref?.();
+}
+
+async function armAfterSend(games, chatId, game, key, send, arm) {
+    clearTimeout(game[key]);
+    game[key + "Send"] = send;
+    try {
+        return await send();
+    } finally {
+        if (game[key + "Send"] === send && games.get(chatId) === game) {
+            arm();
+        }
+    }
 }
 
 // Games follow the group's gamesenabled setting. Group-only games say no in DMs.
@@ -1842,11 +1856,10 @@ async function handleTtt(sock, msg, ctx) {
             timeout: null
         };
         tttGames.set(chatId, botGame);
-        armTimer(sock, tttGames, chatId, botGame, TTT_GAME_MS, "Time is up, so the tic-tac-toe game ended.");
-        await sock.sendMessage(chatId, {
+        await armAfterSend(tttGames, chatId, botGame, "timeout", () => sock.sendMessage(chatId, {
             text: `${tag(senderJid)} (X) vs me (O)\n${renderTttBoard(botGame.board)}\n${tttTurnText(botGame)}`,
             mentions: [senderJid]
-        });
+        }), () => armTimer(sock, tttGames, chatId, botGame, TTT_GAME_MS, "Time is up, so the tic-tac-toe game ended."));
         return;
     }
 
@@ -1866,11 +1879,10 @@ async function handleTtt(sock, msg, ctx) {
 
         game.players[1] = senderJid;
         game.status = "playing";
-        armTimer(sock, tttGames, chatId, game, TTT_GAME_MS, "Time is up, so the tic-tac-toe game ended.");
-        await sock.sendMessage(chatId, {
+        await armAfterSend(tttGames, chatId, game, "timeout", () => sock.sendMessage(chatId, {
             text: `${tag(game.players[0])} (X) vs ${tag(game.players[1])} (O)\n${renderTttBoard(game.board)}\n${tttTurnText(game)}`,
             mentions: [...game.players]
-        });
+        }), () => armTimer(sock, tttGames, chatId, game, TTT_GAME_MS, "Time is up, so the tic-tac-toe game ended."));
         return;
     }
 
@@ -1902,11 +1914,10 @@ async function handleTtt(sock, msg, ctx) {
         timeout: null
     };
     tttGames.set(chatId, newGame);
-    armTimer(sock, tttGames, chatId, newGame, TTT_LOBBY_MS, "Nobody joined, so the tic-tac-toe lobby closed.");
-    await sock.sendMessage(chatId, {
+    await armAfterSend(tttGames, chatId, newGame, "timeout", () => sock.sendMessage(chatId, {
         text: `${tag(senderJid)} wants to play tic-tac-toe as X. Send ${commandPrefix}ttt join to play as O.`,
         mentions: [senderJid]
-    });
+    }), () => armTimer(sock, tttGames, chatId, newGame, TTT_LOBBY_MS, "Nobody joined, so the tic-tac-toe lobby closed."));
 }
 
 // the desktop ai picks the square when it can. if it picks something that isnt free (or the desktop isnt on) the built in bot plays instead
@@ -2176,11 +2187,19 @@ async function handleNumGuess(sock, msg, ctx) {
     };
     numGuessGames.set(chatId, newGame);
     log.info("games", `Starting number guessing game in ${describeGroup(chatId)}, 1 to ${max}, the number is: ${newGame.secret}`);
-    armTimer(sock, numGuessGames, chatId, newGame, (newGame.durationMs = gameMs(chatId, NUMGUESS_GAME_MS)), "Time is up, so the game ended.", game => `The number was ${game.secret}.`);
-    armTimer(sock, numGuessGames, chatId, newGame, NUMGUESS_IDLE_MS, "Nobody guessed for a while, so the game ended.", game => `The number was ${game.secret}.`, "idleTimeout");
-    await sock.sendMessage(chatId, {
+    newGame.durationMs = gameMs(chatId, NUMGUESS_GAME_MS);
+    const sent = sock.sendMessage(chatId, {
         text: `I'm thinking of a number between 1 and ${max}. Send a number to guess it.`
     });
+    const gameTimer = armAfterSend(numGuessGames, chatId, newGame, "timeout", () => sent, () => {
+        newGame.startedAt = Date.now();
+        armTimer(sock, numGuessGames, chatId, newGame, newGame.durationMs, "Time is up, so the game ended.", game => `The number was ${game.secret}.`);
+    });
+    const idleTimer = armAfterSend(numGuessGames, chatId, newGame, "idleTimeout", () => sent, () => {
+        newGame.lastGuessAt = Date.now();
+        armTimer(sock, numGuessGames, chatId, newGame, NUMGUESS_IDLE_MS, "Nobody guessed for a while, so the game ended.", game => `The number was ${game.secret}.`, "idleTimeout");
+    });
+    await Promise.all([gameTimer, idleTimer]);
 }
 
 async function handleNumGuessAnswer(sock, msg, chatId, senderJid, text) {
@@ -2216,9 +2235,11 @@ async function handleNumGuessAnswer(sock, msg, chatId, senderJid, text) {
     }
 
     game.lastGuessAt = Date.now();
-    armTimer(sock, numGuessGames, chatId, game, NUMGUESS_IDLE_MS, "Nobody guessed for a while, so the game ended.", game => `The number was ${game.secret}.`, "idleTimeout");
-    await sock.sendMessage(chatId, {
+    await armAfterSend(numGuessGames, chatId, game, "idleTimeout", () => sock.sendMessage(chatId, {
         text: `${guess < game.secret ? "Higher" : "Lower"}. It's between ${game.low} and ${game.high}.`
+    }), () => {
+        game.lastGuessAt = Date.now();
+        armTimer(sock, numGuessGames, chatId, game, NUMGUESS_IDLE_MS, "Nobody guessed for a while, so the game ended.", game => `The number was ${game.secret}.`, "idleTimeout");
     });
     return true;
 }
@@ -2376,9 +2397,12 @@ async function startWordleGame(sock, msg, chatId, commandPrefix) {
         game.loading = false;
         game.startedAt = Date.now();
         log.info("games", `Starting wordle game in ${describeGroup(chatId)} with word: ${game.word}`);
-        armTimer(sock, wordleGames, chatId, game, (game.durationMs = gameMs(chatId, WORDLE_GAME_MS)), "Time is up, so the wordle game ended.", game => `The word was "${game.word}".`);
-        await sock.sendMessage(chatId, {
+        game.durationMs = gameMs(chatId, WORDLE_GAME_MS);
+        await armAfterSend(wordleGames, chatId, game, "timeout", () => sock.sendMessage(chatId, {
             text: `Wordle! Guess the ${WORDLE_LENGTH}-letter word in ${WORDLE_MAX_GUESSES} tries with ${commandPrefix}wordle <word>.`
+        }), () => {
+            game.startedAt = Date.now();
+            armTimer(sock, wordleGames, chatId, game, game.durationMs, "Time is up, so the wordle game ended.", game => `The word was "${game.word}".`);
         });
     } catch (error) {
         if (wordleGames.get(chatId) === game) {
@@ -2579,9 +2603,12 @@ async function startAnagramGame(sock, msg, chatId) {
         game.startedAt = Date.now();
         log.info("games", `Starting anagram game in ${describeGroup(chatId)} with word: ${lowerWord} (scrambled: ${scrambled})`);
         game.loading = false;
-        armTimer(sock, anagramGames, chatId, game, (game.durationMs = gameMs(chatId, ANAGRAM_GAME_MS)), "Time is up, so nobody got it.", game => `The word was "${game.word}".`);
-        await sock.sendMessage(chatId, {
+        game.durationMs = gameMs(chatId, ANAGRAM_GAME_MS);
+        await armAfterSend(anagramGames, chatId, game, "timeout", () => sock.sendMessage(chatId, {
             text: `Unscramble this word: ${scrambled.toUpperCase()}`
+        }), () => {
+            game.startedAt = Date.now();
+            armTimer(sock, anagramGames, chatId, game, game.durationMs, "Time is up, so nobody got it.", game => `The word was "${game.word}".`);
         });
     } catch (error) {
         if (anagramGames.get(chatId) === game) {
@@ -2802,9 +2829,10 @@ async function handleHotPotato(sock, msg, ctx) {
         timeout: null
     };
     hotPotatoGames.set(chatId, newGame);
-    armPotatoTimer(sock, chatId, newGame, randomInt(HOTPOTATO_MIN_MS, HOTPOTATO_MAX_MS));
 
-    await sock.sendMessage(chatId, { text: potatoText(newGame), mentions: [senderJid] });
+    await armAfterSend(hotPotatoGames, chatId, newGame, "timeout",
+        () => sock.sendMessage(chatId, { text: potatoText(newGame), mentions: [senderJid] }),
+        () => armPotatoTimer(sock, chatId, newGame, randomInt(HOTPOTATO_MIN_MS, HOTPOTATO_MAX_MS)));
 }
 
 async function handlePass(sock, msg, ctx) {
@@ -3079,7 +3107,7 @@ async function handleBlackjack(sock, msg, ctx) {
         return;
     }
     blackjackGames.set(chatId, newGame);
-    armTimer(
+    await armAfterSend(blackjackGames, chatId, newGame, "idleTimeout", () => reply(sock, msg, blackjackTable(newGame)), () => armTimer(
         sock,
         blackjackGames,
         chatId,
@@ -3088,8 +3116,7 @@ async function handleBlackjack(sock, msg, ctx) {
         "The blackjack game has timed out and ended.",
         null,
         "idleTimeout"
-    );
-    await reply(sock, msg, blackjackTable(newGame));
+    ));
 }
 
 // hit and stand are plain words and only the player who started the game can use them.
@@ -3107,16 +3134,6 @@ async function handleBlackjackMove(sock, msg, chatId, senderJid, text) {
         return false;
     }
     // still playing, so restart the idle timer
-    armTimer(
-        sock,
-        blackjackGames,
-        chatId,
-        game,
-        BLACKJACK_IDLE_MS,
-        "The blackjack game has timed out and ended.",
-        null,
-        "idleTimeout"
-    );
     if (move === "hit") {
         game.player.push(game.deck.pop());
         const total = handTotal(game.player);
@@ -3127,7 +3144,16 @@ async function handleBlackjackMove(sock, msg, chatId, senderJid, text) {
             return true;
         }
         if (total < 21) {
-            await reply(sock, msg, blackjackTable(game));
+            await armAfterSend(blackjackGames, chatId, game, "idleTimeout", () => reply(sock, msg, blackjackTable(game)), () => armTimer(
+                sock,
+                blackjackGames,
+                chatId,
+                game,
+                BLACKJACK_IDLE_MS,
+                "The blackjack game has timed out and ended.",
+                null,
+                "idleTimeout"
+            ));
             return true;
         }
         // exactly 21 means standing is the only sensible move, so we just do it for them
@@ -3310,12 +3336,11 @@ async function handleWordChain(sock, msg, ctx) {
         idleTimeout: null
     };
     wordChainGames.set(chatId, newGame);
-    armWordChainTimer(sock, chatId, newGame);
-    await reply(
+    await armAfterSend(wordChainGames, chatId, newGame, "idleTimeout", () => reply(
         sock,
         msg,
         `${wordChainText(newGame)}\nAnyone can add a word, so you can also play alone. A word must be 3 to 20 letters and cannot be repeated. The game ends after one minute without a word.`
-    );
+    ), () => armWordChainTimer(sock, chatId, newGame));
 }
 
 function armWordChainTimer(sock, chatId, game) {
@@ -3360,8 +3385,9 @@ async function handleWordChainAnswer(sock, msg, chatId, senderJid, text) {
     game.used.add(word);
     game.count++;
     game.letter = word[word.length - 1];
-    armWordChainTimer(sock, chatId, game);
-    await reply(sock, msg, wordChainText(game));
+    await armAfterSend(wordChainGames, chatId, game, "idleTimeout",
+        () => reply(sock, msg, wordChainText(game)),
+        () => armWordChainTimer(sock, chatId, game));
     eggs.event("wordchain", { sock, chatId, msg });
     return true;
 }
@@ -3622,13 +3648,12 @@ async function handleMinesweeper(sock, msg, ctx) {
         idleTimeout: null
     };
     minesweeperGames.set(chatId, newGame);
-    armMinesweeperTimer(sock, chatId, newGame);
-    await sendMinesweeper(
+    await armAfterSend(minesweeperGames, chatId, newGame, "idleTimeout", () => sendMinesweeper(
         sock,
         chatId,
         newGame,
         minesweeperText(newGame) + "\nAnyone can play. Your first dig is always safe. The game ends after three minutes without a move."
-    );
+    ), () => armMinesweeperTimer(sock, chatId, newGame));
 }
 
 async function handleMinesweeperAnswer(sock, msg, chatId, senderJid, text) {
@@ -3664,8 +3689,9 @@ async function handleMinesweeperAnswer(sock, msg, chatId, senderJid, text) {
             await sendMinesweeper(sock, chatId, game, tag(senderJid) + " found every mine!", true, [senderJid]);
             return true;
         }
-        armMinesweeperTimer(sock, chatId, game);
-        await sendMinesweeper(sock, chatId, game, minesweeperText(game));
+        await armAfterSend(minesweeperGames, chatId, game, "idleTimeout",
+            () => sendMinesweeper(sock, chatId, game, minesweeperText(game)),
+            () => armMinesweeperTimer(sock, chatId, game));
         return true;
     }
     if (game.flagged.has(key)) {
@@ -3693,8 +3719,9 @@ async function handleMinesweeperAnswer(sock, msg, chatId, senderJid, text) {
         await casino.award(sock, chatId, senderJid, "minesweeper", { level: game.level, hints: game.hintsUsed });
         return true;
     }
-    armMinesweeperTimer(sock, chatId, game);
-    await sendMinesweeper(sock, chatId, game, minesweeperText(game));
+    await armAfterSend(minesweeperGames, chatId, game, "idleTimeout",
+        () => sendMinesweeper(sock, chatId, game, minesweeperText(game)),
+        () => armMinesweeperTimer(sock, chatId, game));
     return true;
 }
 
@@ -3940,8 +3967,9 @@ async function handleCrossword(sock, msg, ctx) {
             return;
         }
         game.revealed.add(hidden[randomInt(0, hidden.length - 1)]);
-        armCrosswordTimer(sock, chatId, game);
-        await sendCrossword(sock, chatId, game, crosswordText(game));
+        await armAfterSend(crosswordGames, chatId, game, "idleTimeout",
+            () => sendCrossword(sock, chatId, game, crosswordText(game)),
+            () => armCrosswordTimer(sock, chatId, game));
         return;
     }
     if (argument) {
@@ -3973,8 +4001,9 @@ async function handleCrossword(sock, msg, ctx) {
         newGame.starterIds = senderIds(msg);
         crosswordGames.set(chatId, newGame);
         log.info("games", `Starting crossword game in ${describeGroup(chatId)}. The answers are: ${newGame.words.map(entry => entry.number + (entry.across ? "a" : "d") + " " + entry.word).join(", ")}`);
-        armCrosswordTimer(sock, chatId, newGame);
-        await sendCrossword(sock, chatId, newGame, crosswordText(newGame) + "\nAnyone can play. The game ends after five minutes without an answer.");
+        await armAfterSend(crosswordGames, chatId, newGame, "idleTimeout",
+            () => sendCrossword(sock, chatId, newGame, crosswordText(newGame) + "\nAnyone can play. The game ends after five minutes without an answer."),
+            () => armCrosswordTimer(sock, chatId, newGame));
     } finally {
         crosswordMaking.delete(chatId);
     }
@@ -4015,8 +4044,9 @@ async function handleCrosswordAnswer(sock, msg, chatId, senderJid, text) {
         await casino.award(sock, chatId, senderJid, "crossword");
         return true;
     }
-    armCrosswordTimer(sock, chatId, game);
-    await sendCrossword(sock, chatId, game, tag(senderJid) + " got " + label + "!\n\n" + crosswordText(game), [senderJid]);
+    await armAfterSend(crosswordGames, chatId, game, "idleTimeout",
+        () => sendCrossword(sock, chatId, game, tag(senderJid) + " got " + label + "!\n\n" + crosswordText(game), [senderJid]),
+        () => armCrosswordTimer(sock, chatId, game));
     return true;
 }
 
@@ -4326,8 +4356,9 @@ async function handleConnect4(sock, msg, ctx) {
             timeout: null
         };
         connect4Games.set(chatId, botGame);
-        armConnect4Timer(sock, chatId, botGame);
-        await sendConnect4(sock, chatId, botGame, `${connect4Names(botGame)}\n${connect4TurnText(botGame)}`, [senderJid]);
+        await armAfterSend(connect4Games, chatId, botGame, "timeout",
+            () => sendConnect4(sock, chatId, botGame, `${connect4Names(botGame)}\n${connect4TurnText(botGame)}`, [senderJid]),
+            () => armConnect4Timer(sock, chatId, botGame));
         return;
     }
 
@@ -4346,8 +4377,9 @@ async function handleConnect4(sock, msg, ctx) {
         }
         game.players[1] = senderJid;
         game.status = "playing";
-        armConnect4Timer(sock, chatId, game);
-        await sendConnect4(sock, chatId, game, `${connect4Names(game)}\n${connect4TurnText(game)}`, [...game.players]);
+        await armAfterSend(connect4Games, chatId, game, "timeout",
+            () => sendConnect4(sock, chatId, game, `${connect4Names(game)}\n${connect4TurnText(game)}`, [...game.players]),
+            () => armConnect4Timer(sock, chatId, game));
         return;
     }
 
@@ -4378,11 +4410,10 @@ async function handleConnect4(sock, msg, ctx) {
         timeout: null
     };
     connect4Games.set(chatId, newGame);
-    armTimer(sock, connect4Games, chatId, newGame, CONNECT4_LOBBY_MS, "Nobody joined, so the connect 4 lobby closed.");
-    await sock.sendMessage(chatId, {
+    await armAfterSend(connect4Games, chatId, newGame, "timeout", () => sock.sendMessage(chatId, {
         text: `${tag(senderJid)} wants to play connect 4 as red. Send ${commandPrefix}connect4 join to play as yellow.`,
         mentions: [senderJid]
-    });
+    }), () => armTimer(sock, connect4Games, chatId, newGame, CONNECT4_LOBBY_MS, "Nobody joined, so the connect 4 lobby closed."));
 }
 
 async function handleConnect4Move(sock, chatId, senderJid, text) {
@@ -4431,14 +4462,16 @@ async function handleConnect4Move(sock, chatId, senderJid, text) {
             eggs.event("connect4bot", { sock, chatId, when: Boolean(botLine) });
             return true;
         }
-        armConnect4Timer(sock, chatId, game);
-        await sendConnect4(sock, chatId, game, `I played ${botCol + 1}. ${connect4TurnText(game)}`, [senderJid]);
+        await armAfterSend(connect4Games, chatId, game, "timeout",
+            () => sendConnect4(sock, chatId, game, `I played ${botCol + 1}. ${connect4TurnText(game)}`, [senderJid]),
+            () => armConnect4Timer(sock, chatId, game));
         return true;
     }
 
     game.turn = game.turn === 0 ? 1 : 0;
-    armConnect4Timer(sock, chatId, game);
-    await sendConnect4(sock, chatId, game, connect4TurnText(game), [...game.players]);
+    await armAfterSend(connect4Games, chatId, game, "timeout",
+        () => sendConnect4(sock, chatId, game, connect4TurnText(game), [...game.players]),
+        () => armConnect4Timer(sock, chatId, game));
     return true;
 }
 
@@ -4604,8 +4637,10 @@ async function handleHangman(sock, msg, ctx) {
         newGame.word = word.toLowerCase();
         newGame.loading = false;
         log.info("games", `Starting hangman in ${describeGroup(chatId)} with word: ${newGame.word}`);
-        armTimer(sock, hangmanGames, chatId, newGame, gameMs(chatId, HANGMAN_GAME_MS), "Time is up, so the hangman game ended.", game => `The word was "${game.word}".`);
-        await sendHangman(sock, chatId, newGame, `Hangman. Send a letter to guess, or the whole word. ${HANGMAN_MAX_MISSES} misses and it is over. You have ${formatGameTime(gameMs(chatId, HANGMAN_GAME_MS))}.`);
+        const limitMs = gameMs(chatId, HANGMAN_GAME_MS);
+        await armAfterSend(hangmanGames, chatId, newGame, "timeout",
+            () => sendHangman(sock, chatId, newGame, `Hangman. Send a letter to guess, or the whole word. ${HANGMAN_MAX_MISSES} misses and it is over. You have ${formatGameTime(limitMs)}.`),
+            () => armTimer(sock, hangmanGames, chatId, newGame, limitMs, "Time is up, so the hangman game ended.", game => `The word was "${game.word}".`));
     } catch (error) {
         if (hangmanGames.get(chatId) === newGame) {
             hangmanGames.delete(chatId);
@@ -4759,8 +4794,10 @@ async function handleTrivia(sock, msg, ctx) {
 
         Object.assign(newGame, question, { loading: false });
         log.info("games", `Starting trivia in ${describeGroup(chatId)}: ${question.question} The answer is ${triviaAnswerText(newGame)}`);
-        armTimer(sock, triviaGames, chatId, newGame, gameMs(chatId, TRIVIA_GAME_MS), "Time is up, so nobody got it.", game => `The answer was ${triviaAnswerText(game)}.`);
-        await reply(sock, msg, `${triviaText(newGame)}\n\nSend A, B, C or D. You have ${formatGameTime(gameMs(chatId, TRIVIA_GAME_MS))}.`);
+        const limitMs = gameMs(chatId, TRIVIA_GAME_MS);
+        await armAfterSend(triviaGames, chatId, newGame, "timeout",
+            () => reply(sock, msg, `${triviaText(newGame)}\n\nSend A, B, C or D. You have ${formatGameTime(limitMs)}.`),
+            () => armTimer(sock, triviaGames, chatId, newGame, limitMs, "Time is up, so nobody got it.", game => `The answer was ${triviaAnswerText(game)}.`));
     } catch (error) {
         if (triviaGames.get(chatId) === newGame) {
             triviaGames.delete(chatId);
@@ -4806,7 +4843,7 @@ async function handleTriviaAnswer(sock, msg, chatId, senderJid, text) {
 }
 
 // chess keeps its own games, it only borrows the timer and tag helpers from here, plus the saved map so a restart doesnt wipe its games
-const chess = chessgame.create({ gameAllowed, canStartGame, armTimer, clearGameTimers, tag, limitedHint, maxHints: MAX_HINTS, GameMap: SavedMap });
+const chess = chessgame.create({ gameAllowed, canStartGame, armTimer, armAfterSend, clearGameTimers, tag, limitedHint, maxHints: MAX_HINTS, GameMap: SavedMap });
 
 const EXTRA_COMMANDS = {
     "!coin": handleCoin,
