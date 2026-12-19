@@ -70,7 +70,7 @@ const help = require("./help.js");
 const logging = require("./logging.js");
 const { log } = logging;
 
-const { isToxic, hasSlur } = require("./moderation.js");
+const { isToxic, hasSlur, hasPorn } = require("./moderation.js");
 
 const ENV_BADWORD_THRESHOLD = Number(process.env.BADWORD_THRESHOLD);
 const MOD_RENAMES = {
@@ -475,24 +475,39 @@ const startSock = async () => {
     });
 
     const fetchGroupMetadata = sock.groupMetadata.bind(sock);
+    const groupMetadataLookups = new Map();
     sock.groupMetadata = async (jid) => {
         const entry = groupMetadataCache.get(jid);
         if (entry && Date.now() - entry.time < GROUP_CACHE_TTL_MS) {
             return entry.metadata;
         }
-        const metadata = await fetchGroupMetadata(jid);
-        groupMetadataCache.set(jid, { metadata, time: Date.now() });
-        return metadata;
+        let lookup = groupMetadataLookups.get(jid);
+        if (!lookup) {
+            lookup = fetchGroupMetadata(jid).then(metadata => {
+                if (groupMetadataLookups.get(jid) === lookup) {
+                    groupMetadataCache.set(jid, { metadata, time: Date.now() });
+                }
+                return metadata;
+            }).finally(() => {
+                if (groupMetadataLookups.get(jid) === lookup) {
+                    groupMetadataLookups.delete(jid);
+                }
+            });
+            groupMetadataLookups.set(jid, lookup);
+        }
+        return lookup;
     };
 
     // Drop a group from the cache whenever it changes.
     sock.ev.on("groups.update", (updates) => {
         for (const update of updates) {
             groupMetadataCache.delete(update.id);
+            groupMetadataLookups.delete(update.id);
         }
     });
     sock.ev.on("group-participants.update", ({ id }) => {
         groupMetadataCache.delete(id);
+        groupMetadataLookups.delete(id);
     });
 
     // log what the bot sends back, so the console shows each reply under its command.
@@ -1220,6 +1235,39 @@ const startSock = async () => {
             ) {
                 const botIsAdmin = await isBotAdmin(slurChatId);
                 log.info("mod", `Slur: ${botIsAdmin ? "deleted" : "not deleted (bot is not an admin)"} a message from ${msg.pushName || msg.key.participant}`);
+                if (botIsAdmin) {
+                    await sock.sendMessage(slurChatId, { delete: msg.key });
+                    if (extras.extraCommandsEnabled()) {
+                        try {
+                            await extras.curseDeleted(sock, msg, { chatId: slurChatId, senderJid: msg.key.participant || msg.key.participantAlt || slurChatId });
+                        } catch (error) {
+                            log.error("mod", "Could not give the curse warning:", error);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            const caption = getText(msg.message) ? "" : writtenIn(msg.message);
+            if (
+                slurChatId.endsWith("@g.us") &&
+                (getGroupSetting(slurChatId, "antibadword") || getGroupSetting(slurChatId, "antibadwordnosay")) &&
+                isGroupEnabled(slurChatId) &&
+                !isKnownCommand(caption) &&
+                hasPorn(caption)
+            ) {
+                const botIsAdmin = await isBotAdmin(slurChatId);
+                log.info("mod", `Porn word in a caption or poll: ${botIsAdmin ? "deleted" : "not deleted (bot is not an admin)"} a message from ${msg.pushName || msg.key.participant}`);
+                if (!getGroupSetting(slurChatId, "antibadwordnosay")) {
+                    let note = (botIsAdmin ? "This message was deleted. " : "") + "Please be nice.";
+                    if (getGroupSetting(slurChatId, "antibadwordreport")) {
+                        note += " (If you think it was a mistake please contact the group admin.)";
+                    }
+                    if (getGroupSetting(slurChatId, "badwordlog") !== "silent") {
+                        note += "\nToxicity score: 1";
+                    }
+                    await reply(sock, msg, note);
+                }
                 if (botIsAdmin) {
                     await sock.sendMessage(slurChatId, { delete: msg.key });
                     if (extras.extraCommandsEnabled()) {

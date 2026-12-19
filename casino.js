@@ -5,6 +5,7 @@ const { reply } = require("./utils.js");
 const lockdown = require("./lockdown.js");
 const { log } = require("./logging.js");
 const { keepBrokenCopy } = require("./backup.js");
+const { writeBehind } = require("./writebehind.js");
 const { getQuote } = require("./stockprices.js");
 
 const STATE_FILE = process.env.CASINO_STATE_FILE || path.join(__dirname, "casino-state.json");
@@ -97,9 +98,11 @@ function saveNow() {
     }
 }
 
+const scheduleSave = writeBehind(saveNow);
+
 function saveSoon() {
     dirty = true;
-    saveNow();
+    scheduleSave();
 }
 
 function tag(jid) {

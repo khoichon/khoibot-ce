@@ -3,10 +3,17 @@
 // everything here fails open, if the api is down the media just stays.
 
 const crypto = require("node:crypto");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { execFile } = require("node:child_process");
+const { promisify } = require("node:util");
 const { downloadMediaMessage, normalizeMessageContent } = require("baileys");
 const sharp = require("sharp");
 const { isImageBad } = require("./moderation.js");
 const { log } = require("./logging.js");
+
+const execFileAsync = promisify(execFile);
 
 // the vision models eat a lot of ram, so the api only loads them when BADWORD_VISION is 1
 // and the bot only sends pictures when the same switch is on
@@ -23,6 +30,8 @@ const silentLogger = {
 // anything bigger than this is not worth downloading just to look at it
 const MAX_BYTES = 15 * 1024 * 1024;
 const MAX_INPUT_PIXELS = 50 * 1000 * 1000;
+const FRAME_SPOTS = [0.1, 0.5, 0.9];
+const FRAME_TIMEOUT_MS = 15 * 1000;
 
 // the model is slow on the pi, so only a few pictures are checked at the same time.
 // when it is busy the extra ones are let through instead of piling up
@@ -44,7 +53,6 @@ function remember(hash, verdict) {
 }
 
 // finds the picture inside a message, view once and disappearing messages included.
-// videos and gifs already carry a tiny preview picture, so those are not downloaded
 function findMedia(msg) {
     const content = normalizeMessageContent(msg.message);
     if (!content) {
@@ -58,8 +66,9 @@ function findMedia(msg) {
     if (content.stickerMessage) {
         return { kind: "sticker", info: content.stickerMessage, wrapped, download: true };
     }
-    if (content.videoMessage && content.videoMessage.jpegThumbnail) {
-        return { kind: "video", info: content.videoMessage, wrapped, download: false };
+    const video = content.videoMessage || content.ptvMessage;
+    if (video) {
+        return { kind: "video", info: video, wrapped, download: false };
     }
     return null;
 }
@@ -88,6 +97,74 @@ async function downloadCapped(sock, media) {
     return Buffer.concat(chunks);
 }
 
+async function videoFrames(raw) {
+    const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "khoibot-frames-"));
+    try {
+        const input = path.join(dir, "video");
+        await fs.promises.writeFile(input, raw);
+        const { stdout } = await execFileAsync("ffprobe", ["-v", "error", "-protocol_whitelist", "file", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", input], { timeout: FRAME_TIMEOUT_MS });
+        const seconds = Number(stdout.trim()) || 0;
+        const frames = [];
+        for (const second of new Set(FRAME_SPOTS.map(spot => (seconds * spot).toFixed(2)))) {
+            const output = path.join(dir, `${second}.jpg`);
+            await execFileAsync("ffmpeg", ["-y", "-loglevel", "error", "-protocol_whitelist", "file", "-ss", second, "-i", input, "-frames:v", "1", "-q:v", "3", output], { timeout: FRAME_TIMEOUT_MS });
+            if (fs.existsSync(output)) {
+                frames.push({ raw: await fs.promises.readFile(output), page: 0 });
+            }
+        }
+        return frames;
+    } finally {
+        await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
+}
+
+async function stickerFrames(raw) {
+    const { pages = 1 } = await sharp(raw, { limitInputPixels: MAX_INPUT_PIXELS }).metadata();
+    const spots = pages > 1 ? FRAME_SPOTS : [0];
+    return [...new Set(spots.map(spot => Math.floor(pages * spot)))].map(page => ({ raw, page }));
+}
+
+async function checkFrames(frames, threshold) {
+    let result = null;
+    for (const { raw, page } of frames) {
+        const picture = await sharp(raw, { page, limitInputPixels: MAX_INPUT_PIXELS })
+            .rotate()
+            .resize({ width: 1024, height: 1024, fit: "inside", withoutEnlargement: true })
+            .flatten({ background: "#ffffff" })
+            .jpeg({ quality: 85 })
+            .toBuffer();
+        result = await isImageBad(picture, threshold);
+        if (result.bad) {
+            break;
+        }
+    }
+    return result;
+}
+
+async function checkVideo(sock, media, threshold) {
+    const hash = media.info.fileSha256?.length ? Buffer.from(media.info.fileSha256).toString("hex") : null;
+    if (seen.has(hash)) {
+        return seen.get(hash);
+    }
+    const preview = media.info.jpegThumbnail?.length ? Buffer.from(media.info.jpegThumbnail) : null;
+    const result = preview && await checkFrames([{ raw: preview, page: 0 }], threshold);
+    if (result?.bad || Number(media.info.fileLength) > MAX_BYTES) {
+        return result;
+    }
+    try {
+        const raw = await downloadCapped(sock, media);
+        const checked = raw && await checkFrames(await videoFrames(raw), threshold);
+        if (!checked) {
+            return result;
+        }
+        remember(hash, checked);
+        return checked;
+    } catch (error) {
+        log.warn("mod", "Could not check the frames of a video:", error.message);
+        return result;
+    }
+}
+
 // returns null when there is nothing to check, otherwise { bad, kind, reason, score, text }
 async function checkMessage(sock, msg, threshold = 0.9) {
     const media = findMedia(msg);
@@ -100,17 +177,16 @@ async function checkMessage(sock, msg, threshold = 0.9) {
     }
     pending++;
     try {
-        let raw;
-        if (media.download) {
-            if (Number(media.info.fileLength) > MAX_BYTES) {
-                return null;
-            }
-            raw = await downloadCapped(sock, media);
-            if (!raw) {
-                return null;
-            }
-        } else {
-            raw = Buffer.from(media.info.jpegThumbnail);
+        if (!media.download) {
+            const result = await checkVideo(sock, media, threshold);
+            return result && { ...result, kind: media.kind };
+        }
+        if (Number(media.info.fileLength) > MAX_BYTES) {
+            return null;
+        }
+        const raw = await downloadCapped(sock, media);
+        if (!raw) {
+            return null;
         }
 
         const hash = hashOf(raw);
@@ -118,15 +194,7 @@ async function checkMessage(sock, msg, threshold = 0.9) {
             return { ...seen.get(hash), kind: media.kind };
         }
 
-        // one flat jpeg that is not huge, animated stickers turn into their first frame
-        const picture = await sharp(raw, { limitInputPixels: MAX_INPUT_PIXELS })
-            .rotate()
-            .resize({ width: 1024, height: 1024, fit: "inside", withoutEnlargement: true })
-            .flatten({ background: "#ffffff" })
-            .jpeg({ quality: 85 })
-            .toBuffer();
-
-        const result = await isImageBad(picture, threshold);
+        const result = await checkFrames(await stickerFrames(raw), threshold);
         const verdict = {
             bad: result.bad,
             reason: result.reason,

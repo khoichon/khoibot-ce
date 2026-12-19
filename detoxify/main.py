@@ -18,17 +18,44 @@ MODEL_CHOICE = os.environ.get("BADWORD_MODEL", "detoxify").strip().lower()
 if MODEL_CHOICE not in ("detoxify", "textdetox", "auto"):
     raise RuntimeError(f"BADWORD_MODEL must be detoxify, textdetox or auto, got: {MODEL_CHOICE}")
 
+QUANTIZE = os.environ.get("BADWORD_QUANTIZE", "0").strip() == "1"
+
+MAX_TEXTS = 32
+MAX_GROUP = 8
+
+
+def quantized(model):
+    if not QUANTIZE:
+        return model
+    try:
+        import torch
+        from torch.ao.quantization import quantize_dynamic
+
+        if torch.backends.quantized.engine == "none" and "qnnpack" in torch.backends.quantized.supported_engines:
+            torch.backends.quantized.engine = "qnnpack"
+        return quantize_dynamic(model.eval(), {torch.nn.Linear}, dtype=torch.qint8, inplace=True)
+    except Exception as error:
+        print("could not quantize the model, running it as normal:", error)
+        return model
+
 
 def load_detoxify(variant):
     from detoxify import Detoxify
 
     # load once when the server starts, never per request or your ram goes boom
     detox = Detoxify(variant)
+    detox.model = quantized(detox.model)
 
     def scores(text):
         return {key: float(value) for key, value in detox.predict(text).items()}
 
-    return scores
+    def batch(texts):
+        if len(texts) == 1:
+            return [scores(texts[0])]
+        found = detox.predict(texts)
+        return [{key: float(values[index]) for key, values in found.items()} for index in range(len(texts))]
+
+    return scores, batch
 
 
 def load_textdetox():
@@ -39,6 +66,7 @@ def load_textdetox():
     tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
     model = AutoModelForSequenceClassification.from_pretrained(MODEL_NAME)
     model.eval()
+    model = quantized(model)
 
     def scores(text):
         inputs = tokenizer(text, return_tensors="pt", truncation=True, max_length=512)
@@ -47,24 +75,60 @@ def load_textdetox():
         # index 0 is neutral and index 1 is toxic, this model has no other labels
         return {"toxicity": float(torch.softmax(logits, dim=-1)[0][1])}
 
-    return scores
+    def batch(texts):
+        inputs = tokenizer(texts, return_tensors="pt", truncation=True, max_length=512, padding=True)
+        with torch.no_grad():
+            logits = model(**inputs).logits
+        return [{"toxicity": float(row[1])} for row in torch.softmax(logits, dim=-1)]
+
+    return scores, batch
 
 
 # any letter from greek, cyrillic, arabic, thai, chinese, japanese, korean and friends, basically anything that isnt latin
 NON_LATIN = re.compile(r"[Ͱ-῿⺀-￯]")
 
 if MODEL_CHOICE == "detoxify":
-    get_scores = load_detoxify("multilingual")
+    get_scores, get_batch = load_detoxify("multilingual")
 elif MODEL_CHOICE == "textdetox":
-    get_scores = load_textdetox()
+    get_scores, get_batch = load_textdetox()
 else:
-    english_scores = load_detoxify("original")
-    other_scores = load_textdetox()
+    english_scores, english_batch = load_detoxify("original")
+    other_scores, other_batch = load_textdetox()
 
     def get_scores(text):
         if NON_LATIN.search(text):
             return other_scores(text)
         return english_scores(text)
+
+    def get_batch(texts):
+        english = [text for text in texts if not NON_LATIN.search(text)]
+        others = [text for text in texts if NON_LATIN.search(text)]
+        results = {}
+        if english:
+            results.update(zip(english, english_batch(english)))
+        if others:
+            results.update(zip(others, other_batch(others)))
+        return [results[text] for text in texts]
+
+
+def similar_lengths(texts):
+    groups = []
+    for text in sorted(texts, key=len):
+        if groups and len(groups[-1]) < MAX_GROUP and len(text) <= 2 * len(groups[-1][0]) + 16:
+            groups[-1].append(text)
+        else:
+            groups.append([text])
+    return groups
+
+
+def score_all(texts):
+    if QUANTIZE:
+        return [get_scores(text) for text in texts]
+    results = {}
+    for group in similar_lengths(texts):
+        results.update(zip(group, get_batch(group)))
+    return [results[text] for text in texts]
+
 
 print(f"badword model: {MODEL_CHOICE}")
 
@@ -78,7 +142,8 @@ if not API_KEY:
 
 
 class AnalyzeRequest(BaseModel):
-    text: str
+    text: str | None = None
+    texts: list[str] | None = None
 
 
 @app.post("/api/v1/analyze")
@@ -93,13 +158,27 @@ def analyze(
             detail="Invalid API key"
         )
 
-    if not request.text:
+    if request.texts is not None and len(request.texts) > MAX_TEXTS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Too many texts, {MAX_TEXTS} at most"
+        )
+
+    if not all(request.texts or [request.text]):
         raise HTTPException(
             status_code=400,
             detail="Text cannot be empty"
         )
 
     try:
+        if request.texts:
+            with text_lock:
+                results = score_all(request.texts)
+
+            return {
+                "results": [{"scores": scores} for scores in results]
+            }
+
         with text_lock:
             scores = get_scores(request.text)
 

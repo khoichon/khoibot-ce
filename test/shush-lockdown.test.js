@@ -5,6 +5,7 @@ const os = require("node:os");
 const path = require("node:path");
 
 process.env.ENABLE_EXTRA_COMMANDS = "1";
+process.env.EXTRAS_STATE_FILE = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "extras-")), "state.json");
 process.env.LOCKDOWN_STATE_FILE = path.join(os.tmpdir(), `khoibot-lockdown-test-${process.pid}.json`);
 
 const doc = { version: 1, trusted: [], enabledGroups: [], groupSettings: {} };

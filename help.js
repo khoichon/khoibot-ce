@@ -248,8 +248,8 @@ const DETAILS = {
         usage: ["translate <language> <text>", "translate <language> (as a reply to a message)"],
     },
     chineseify: {
-        about: "Writes your text in Chinese characters that sound like it. The AI does it, and a built in sound table takes over if the AI fails. Add -ai or -table at the end to pick one yourself.",
-        usage: ["chineseify <text> [-ai|-table]", "chineseify (as a reply to a message)"],
+        about: "Writes your text in Chinese characters that sound like it, using a built in sound table.",
+        usage: ["chineseify <text>", "chineseify (as a reply to a message)"],
     },
     littranslate: {
         about: "Turns Chinese characters into pinyin with tone marks.",
@@ -472,8 +472,8 @@ const DETAILS = {
         usage: ["flight <flight number>"],
     },
     song: {
-        about: "Sends a song as an mp3 (30 minutes and 50 MB max). Give it some words and it lists 5 youtube matches, then just reply with a number from 1 to 5 (no command) or cancel, or give it a youtube, instagram or tiktok link. A mod can turn it off with !mod downloadsenabled.",
-        usage: ["song <youtube, instagram or tiktok link, or search>"],
+        about: "Sends a song as an mp3 (30 minutes and 50 MB max). Give it some words and it lists 5 youtube matches, then just reply with a number from 1 to 5 (no command) or cancel, or give it a youtube, instagram or tiktok link. Add a number like -192 at the end to pick the quality in kbps. A mod can turn it off with !mod downloadsenabled.",
+        usage: ["song <youtube, instagram or tiktok link, or search> [-64|-96|-128|-160|-192|-256|-320]"],
     },
     warn: {
         about: "Gives someone a warning.",
@@ -580,8 +580,8 @@ const DETAILS = {
         usage: ["ytinfo <youtube link>"],
     },
     video: {
-        about: "Sends a youtube, instagram or tiktok video as an mp4 (10 minutes and 40 MB max, and youtube videos are 480p at most). Give it a link, or some words and it lists 5 matches, then just reply with a number from 1 to 5 (no command) or cancel. A mod can turn it off with !mod downloadsenabled.",
-        usage: ["video <youtube, instagram or tiktok link, or search>"],
+        about: "Sends a youtube, instagram or tiktok video as an mp4 (10 minutes and 40 MB max, and youtube videos are 480p unless you add a quality like -720 at the end). Give it a link, or some words and it lists 5 matches, then just reply with a number from 1 to 5 (no command) or cancel. A mod can turn it off with !mod downloadsenabled.",
+        usage: ["video <youtube, instagram or tiktok link, or search> [-144|-240|-360|-480|-720|-1080]"],
     },
     toimage: {
         about: "Turns a sticker into a normal picture.",
