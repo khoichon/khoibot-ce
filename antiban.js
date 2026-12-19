@@ -446,6 +446,7 @@ function varyText(text) {
 
 const PRIORITY_RANK = { high: 0, normal: 1, low: 2 };
 const MAX_RETRIES = 2;
+const RETRY = Symbol("retry");
 
 // replies to commands count as high, everything else is normal. if something can wait
 // (like welcome messages) pass { priority: "low" } in the send options
@@ -480,6 +481,7 @@ function answersTrustedCommand(options) {
 
 const lane = { tail: Promise.resolve(), lastChat: null, lastSentAt: -Infinity, lastModAt: -Infinity };
 
+let laneHoldMs = 30 * 1000;
 let sendTimeoutMs = 120 * 1000;
 
 function enqueue(task) {
@@ -530,13 +532,27 @@ async function pauseBeforeSend(sock, jid, content, slowdown) {
     }
 }
 
-async function sendAndStamp(jid, send) {
+async function startSend(send, stamp) {
+    const sending = withTimeout((async () => send())());
+    let timer;
+    const held = new Promise(resolve => {
+        timer = setTimeout(resolve, laneHoldMs);
+    });
     try {
-        return await withTimeout(send());
+        await Promise.race([sending, held]);
+    } catch {
     } finally {
+        clearTimeout(timer);
+        stamp();
+    }
+    return { sending };
+}
+
+function sendAndStamp(jid, send) {
+    return startSend(send, () => {
         lane.lastChat = jid;
         lane.lastSentAt = clock.now();
-    }
+    });
 }
 
 function paceModAction(run) {
@@ -547,12 +563,10 @@ function paceModAction(run) {
         if (wait > 0) {
             await clock.sleep(wait);
         }
-        try {
-            return await withTimeout(run());
-        } finally {
+        return startSend(run, () => {
             lane.lastModAt = clock.now();
-        }
-    });
+        });
+    }).then(started => started.sending);
 }
 
 function installSendGuard(sock) {
@@ -606,7 +620,7 @@ function installSendGuard(sock) {
                 queue = { items: [], running: false };
                 plusQueues.set(jid, queue);
             }
-            queue.items.push({ content, options, priority, seq: plusSeq++, queuedAt: clock.now(), resolve, reject });
+            queue.items.push({ content, options, priority, seq: plusSeq++, queuedAt: clock.now(), attempt: 0, resolve, reject });
             if (!queue.running) {
                 queue.running = true;
                 drainPlusQueue(jid, queue);
@@ -618,7 +632,8 @@ function installSendGuard(sock) {
         while (queue.items.length) {
             // most important first, then whoever got here first
             queue.items.sort((a, b) => PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority] || a.seq - b.seq);
-            const item = queue.items[0];
+            const retrying = queue.items.find(waiting => waiting.attempt > 0 && riskAllows(waiting.priority));
+            const item = retrying || queue.items[0];
 
             if (!riskAllows(item.priority)) {
                 // too risky right now so wait it out, but dont hold stuff forever
@@ -635,9 +650,15 @@ function installSendGuard(sock) {
                 continue;
             }
 
-            queue.items.shift();
+            queue.items.splice(queue.items.indexOf(item), 1);
             try {
-                item.resolve(await enqueue(() => sendPlusItem(jid, item)));
+                const result = await deliverPlusItem(jid, item);
+                if (result === RETRY) {
+                    queue.items.push(item);
+                    await clock.sleep(item.retryIn);
+                    continue;
+                }
+                item.resolve(result);
             } catch (error) {
                 item.reject(error);
             }
@@ -661,12 +682,12 @@ function installSendGuard(sock) {
         }
 
         if (item.skipQueue && !riskAllows("high")) {
-            return plusSend(jid, item.content, item.options, "high");
+            return { requeued: plusSend(jid, item.content, item.options, "high") };
         }
 
         // same text in this chat again? shake it up a bit
-        let content = item.content;
-        if (canVary(content)) {
+        let content = item.ready || item.content;
+        if (!item.ready && canVary(content)) {
             const now = clock.now();
             if (wasSentRecently(jid, content.text, now)) {
                 content = { ...content, text: varyText(content.text) };
@@ -674,30 +695,49 @@ function installSendGuard(sock) {
             rememberText(jid, item.content.text, now);
         }
 
-        for (let attempt = 0; ; attempt++) {
-            try {
-                return await sendAndStamp(jid, () => original(jid, content, item.options));
-            } catch (error) {
-                const closed = isClosedConnection(error);
-                const forbidden = error?.output?.statusCode === 403;
+        item.ready = content;
 
-                // closed connection is already counted as a disconnect, and a 403 wont fix itself by retrying
-                if (closed || forbidden || attempt >= MAX_RETRIES) {
-                    if (forbidden) {
-                        recordHealth("forbidden");
-                    }
-                    if (!closed) {
-                        recordHealth("failed");
-                    }
-                    throw error;
-                }
+        return sendAndStamp(jid, () => original(jid, content, item.options));
+    }
 
-                // wait longer each time, the resend uses up a rate limit slot too
-                await clock.sleep(Math.round(2000 * 3 ** attempt * (0.8 + Math.random() * 0.4)));
-                if (!(await takeSlot())) {
-                    return undefined;
+    async function deliverPlusItem(jid, item) {
+        const send = () => sendPlusItem(jid, item);
+        const started = await (item.skipQueue ? send() : enqueue(send));
+        if (!started) {
+            return undefined;
+        }
+        if (started.requeued) {
+            return started.requeued;
+        }
+        try {
+            return await started.sending;
+        } catch (error) {
+            const closed = isClosedConnection(error);
+            const forbidden = error?.output?.statusCode === 403;
+
+            if (closed || forbidden || item.attempt >= MAX_RETRIES) {
+                if (forbidden) {
+                    recordHealth("forbidden");
                 }
+                if (!closed) {
+                    recordHealth("failed");
+                }
+                throw error;
             }
+
+            item.retryIn = Math.round(2000 * 3 ** item.attempt * (0.8 + Math.random() * 0.4));
+            item.attempt++;
+            return RETRY;
+        }
+    }
+
+    async function sendPlusNow(jid, item) {
+        while (true) {
+            const result = await deliverPlusItem(jid, item);
+            if (result !== RETRY) {
+                return result;
+            }
+            await clock.sleep(item.retryIn);
         }
     }
 
@@ -724,7 +764,7 @@ function installSendGuard(sock) {
 
         const skipQueue = priority === "high" && riskFactor() === 1 && answersTrustedCommand(options);
         if (skipQueue && plusEnabled()) {
-            return sendPlusItem(jid, { content, options, skipQueue });
+            return sendPlusNow(jid, { content, options, skipQueue, attempt: 0 });
         }
 
         // plus mode has its own queue (priority, retries, risk checks)
@@ -747,7 +787,7 @@ function installSendGuard(sock) {
             }
             return sendAndStamp(jid, () => original(jid, content, options));
         };
-        return skipQueue ? send() : enqueue(send);
+        return (skipQueue ? send() : enqueue(send)).then(started => started?.sending);
     };
 }
 
@@ -1407,7 +1447,10 @@ module.exports = {
     // Tests only.
     _test: {
         setClock(newClock) { clock = newClock; },
-        setSendTimeout(ms) { sendTimeoutMs = ms; },
+        setSendTimeout(ms, holdMs = ms) {
+            sendTimeoutMs = ms;
+            laneHoldMs = holdMs;
+        },
         clearCounts() {
             sentTimes.length = 0;
         },

@@ -112,6 +112,24 @@ function hasSlur(text) {
     });
 }
 
+const PORN_WORDS = /^(?:(?:you)?p+(?:[o0*@#]+r+|[o0]+\*+|r+0+)n+(?:[o0]?[s5$z]?|hubs?|stars?|sites?|vid(?:eo)?s?)|h+[e3*]+nt[a4@*]+[i1!]+[s5$]?|xvideos?|xnxx|xhamster|redtube|brazzers)$/;
+
+function hasPorn(text) {
+    return [text, readSymbols(text), deobfuscate(text)].some(version => {
+        const plain = slurText(version);
+        return [/[^a-z0-9@$!|*#]+/, /[^a-z0-9@$]+/].some(separator => {
+            const pieces = plain.split(separator).map(piece => piece.replace(/^[!|*#]+|(?<![!|*#])[!|*#]+$/g, "")).filter(Boolean);
+            return pieces.some((piece, index) => {
+                if (PORN_WORDS.test(piece)) {
+                    return true;
+                }
+                const letters = pieces.slice(index, index + 4);
+                return letters.every(letter => letter.length === 1) && PORN_WORDS.test(letters.join(""));
+            });
+        });
+    });
+}
+
 const RETRY_DELAY_MS = 2000;
 const RETRY_PAUSE_MS = 15000;
 let retriesPausedUntil = 0;
@@ -143,7 +161,7 @@ function resetRetryPause() {
     retriesPausedUntil = 0;
 }
 
-async function analyzeText(text) {
+async function askModel(body, timeoutMs = 8000) {
     const apiKey = process.env.BADWORD_API_KEY;
 
     if (!apiKey) {
@@ -153,25 +171,95 @@ async function analyzeText(text) {
     const response = await withConnectionRetry(() => fetch(API_URL, {
         method: "POST",
         // dont wait forever if the model api hangs, errors already fail open
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(timeoutMs),
 
         headers: {
             "Content-Type": "application/json",
             "X-API-Key": apiKey
         },
 
-        body: JSON.stringify({
-            text
-        })
+        body: JSON.stringify(body)
     }));
 
     if (!response.ok) {
-        throw new Error(
+        const error = new Error(
             `Moderation API returned ${response.status}`
         );
+        error.status = response.status;
+        throw error;
     }
 
     return response.json();
+}
+
+function analyzeText(text) {
+    return askModel({ text });
+}
+
+const SCORE_CACHE_MS = 10 * 60 * 1000;
+const SCORE_CACHE_MAX = 300;
+const MAX_BATCH_MS = 20000;
+const BATCH_PAUSE_MS = 10 * 60 * 1000;
+const CLOSE_CALL = 0.001;
+const scoreCache = new Map();
+let batchesPausedUntil = 0;
+
+function cachedScores(text) {
+    const entry = scoreCache.get(text);
+    return entry && Date.now() - entry.time < SCORE_CACHE_MS ? entry : null;
+}
+
+function rememberScores(text, result, batched) {
+    if (typeof result?.scores?.toxicity !== "number") {
+        return;
+    }
+    scoreCache.delete(text);
+    scoreCache.set(text, { result, batched, time: Date.now() });
+    if (scoreCache.size > SCORE_CACHE_MAX) {
+        scoreCache.delete(scoreCache.keys().next().value);
+    }
+}
+
+function resetScoreCache() {
+    scoreCache.clear();
+    batchesPausedUntil = 0;
+}
+
+async function scoreTogether(texts) {
+    const wanted = [...new Set(texts)].filter(text => text && !cachedScores(text));
+    if (wanted.length < 2 || Date.now() < batchesPausedUntil) {
+        return;
+    }
+    let answer;
+    try {
+        answer = await askModel({ texts: wanted }, Math.min(8000 * wanted.length, MAX_BATCH_MS));
+    } catch (error) {
+        if (!error?.status) {
+            throw error;
+        }
+        if (error.status === 422) {
+            batchesPausedUntil = Date.now() + BATCH_PAUSE_MS;
+        }
+        return;
+    }
+    if (answer?.results?.length === wanted.length) {
+        wanted.forEach((text, index) => rememberScores(text, answer.results[index], true));
+    }
+}
+
+function isCloseCall(scores, limits) {
+    return limits.some(limit => Math.abs(scores.toxicity - limit) < CLOSE_CALL) ||
+        Math.abs(scores.obscene - SHORT_OBSCENE_THRESHOLD) < CLOSE_CALL;
+}
+
+async function scoresOf(text, limits) {
+    const cached = cachedScores(text);
+    if (cached && !(cached.batched && isCloseCall(cached.result.scores, limits))) {
+        return cached.result;
+    }
+    const result = await analyzeText(text);
+    rememberScores(text, result, false);
+    return result;
 }
 
 // one or two short words get flagged way too easily by the multilingual model (a plain "look" got deleted),
@@ -212,9 +300,9 @@ function shownText(text) {
 
 async function judge(cleaned, threshold, scaleShort = false) {
     if (!betterLoggingEnabled()) console.log("Analyzing text: " + cleaned);
-    const result = await analyzeText(cleaned);
-
     const needed = neededScore(cleaned, threshold, scaleShort);
+    const result = await scoresOf(cleaned, [needed, threshold, 0.5]);
+
     const obscene = result.scores.obscene === undefined
         ? cleaned.toLowerCase().split(/\s+/).some(word => HIDDEN_SWEARS.includes(word))
         : result.scores.obscene >= SHORT_OBSCENE_THRESHOLD;
@@ -302,16 +390,23 @@ function extraVersions(cleaned, score) {
 }
 
 async function isToxic(text, threshold = 0.7, { scaleShort = false } = {}) {
+    if (hasPorn(text)) {
+        return { toxic: true, score: 1, scores: { toxicity: 1 } };
+    }
+
     const cleaned = deobfuscate(text);
     if (!/[^0-9 .,!?+*/=%()-]/.test(cleaned)) {
         return { toxic: false, score: 0, scores: {} };
     }
 
+    const symbols = deobfuscate(readSymbols(text));
+    if (!cachedScores(cleaned)) {
+        await scoreTogether([cleaned, symbols, ...extraVersions(cleaned, 1)]);
+    }
     let best = await judge(cleaned, threshold, scaleShort);
     if (best.toxic) {
         return best;
     }
-    const symbols = deobfuscate(readSymbols(text));
     const versions = extraVersions(cleaned, best.score);
     if (symbols && symbols !== cleaned) {
         versions.unshift(symbols);
@@ -379,6 +474,10 @@ async function isImageBad(buffer, threshold = 0.7) {
         return { bad: true, reason: "explicit", score: result.nsfw, text };
     }
 
+    if (hasPorn(result.text)) {
+        return { bad: true, reason: "text", score: 1, text };
+    }
+
     const toxicity = result.scores ? result.scores.toxicity : undefined;
     if (text.trim() && typeof toxicity === "number" && toxicity >= thresholdFor(text, threshold)) {
         return { bad: true, reason: "text", score: toxicity, text };
@@ -392,8 +491,10 @@ module.exports = {
     analyzeImage,
     isToxic,
     hasSlur,
+    hasPorn,
     isImageBad,
     withConnectionRetry,
     isConnectionError,
-    resetRetryPause
+    resetRetryPause,
+    resetScoreCache
 };
