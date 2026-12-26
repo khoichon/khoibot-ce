@@ -2,9 +2,10 @@
 // a level and a tag. Otherwise log.* prints exactly what console.* would.
 
 const util = require("node:util");
-const { rememberKey } = require("./utils.js");
+const { rememberKey, getText } = require("./utils.js");
 
 const MAX_MESSAGE_LENGTH = 500;
+const MAX_QUOTE_LENGTH = 200;
 const STACK_LINES = 3;
 
 // Group names by chat id, filled in by index.js when it reads the group.
@@ -170,7 +171,7 @@ function tidyMentions(text, msg) {
 function withName(label, msg) {
     return msg.pushName && optionEnabled("ENABLE_SHOW_NAME") ? `${label} (${msg.pushName})` : label;
 }
-function mediaLabel(message) {
+function unwrapMessage(message) {
     let inner = message;
     for (let depth = 0; depth < 3 && inner; depth++) {
         const next = inner.ephemeralMessage?.message
@@ -182,6 +183,11 @@ function mediaLabel(message) {
         }
         inner = next;
     }
+    return inner;
+}
+
+function mediaLabel(message) {
+    const inner = unwrapMessage(message);
     if (!inner) {
         return null;
     }
@@ -203,6 +209,26 @@ function mediaLabel(message) {
     return null;
 }
 
+function quoteTag(msg) {
+    const info = Object.values(unwrapMessage(msg.message) || {}).find(part => part?.contextInfo?.quotedMessage)?.contextInfo;
+    if (!info) {
+        return null;
+    }
+    const quoted = { key: { participant: info.participant, remoteJid: info.remoteJid }, pushName: nameFor(info.participant) };
+    const sender = withName(senderLabel(quoted, optionEnabled("ENABLE_SHOW_PH")), quoted);
+    if (!optionEnabled("ENABLE_SHOW_MESSAGE")) {
+        return `<RE: ${info.stanzaId} ${sender}>`;
+    }
+    const message = unwrapMessage(info.quotedMessage);
+    const caption = message.imageMessage?.caption || message.videoMessage?.caption;
+    let shown = getText(message) ?? ([mediaLabel(message), caption].filter(Boolean).join(" ") || "[message]");
+    shown = String(shown).replace(/\r?\n/g, "\\n").replace(/>/g, "›");
+    if (shown.length > MAX_QUOTE_LENGTH) {
+        shown = `${shown.slice(0, MAX_QUOTE_LENGTH)}…`;
+    }
+    return `<RE: ${info.stanzaId} ${sender}: ${shown}>`;
+}
+
 // The line for an incoming message.
 function summarizeMessage({ msg, text, color = false }) {
     const chatId = msg.key.remoteJid;
@@ -218,6 +244,11 @@ function summarizeMessage({ msg, text, color = false }) {
         parts.push(paint(optionEnabled("ENABLE_SHOW_GRP") ? `<GRP: ${name}>` : "<GRP>", groupColor, color));
     } else {
         parts.push(paint(chatId?.endsWith("@newsletter") ? "<CHANNEL>" : "<DM>", groupColor, color));
+    }
+
+    const quote = quoteTag(msg);
+    if (quote) {
+        parts.push(paint(quote, groupColor, color));
     }
 
     if (optionEnabled("ENABLE_SHOW_MESSAGE")) {
@@ -341,7 +372,7 @@ function describeContent(content) {
 }
 
 // the line for something the bot sent, tucked under the command it answers
-function formatReply(content, color = useColor("stdout")) {
+function formatReply(content, jid, color = useColor("stdout")) {
     const text = describeContent(content);
     if (text === null) {
         return null;
@@ -350,7 +381,7 @@ function formatReply(content, color = useColor("stdout")) {
     if (shown.length > MAX_MESSAGE_LENGTH) {
         shown = `${shown.slice(0, MAX_MESSAGE_LENGTH)}…`;
     }
-    return REPLY_INDENT + paint(`${REPLY_ARROW} ${shown}`, colorFor("LOG_COLOR_REPLY", "green"), color);
+    return REPLY_INDENT + paint(`${REPLY_ARROW} ${describeGroup(jid)} ${shown}`, colorFor("LOG_COLOR_REPLY", "green"), color);
 }
 
 // logs everything the bot sends. run it before antiban.init so the line shows up
@@ -365,7 +396,7 @@ function watchReplies(sock) {
         }
         try {
             if (betterLoggingEnabled() && optionEnabled("ENABLE_SHOW_MESSAGE")) {
-                const line = formatReply(content);
+                const line = formatReply(content, jid);
                 if (line) {
                     console.log(line);
                 }

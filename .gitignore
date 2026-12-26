@@ -61,4 +61,6 @@ games-state.json
 casino-state.json
 lockdown-state.json
 chatlog-state.json
+customcommands-state.json
+groupstats-state.json
 *.broken-*

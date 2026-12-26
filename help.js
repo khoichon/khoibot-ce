@@ -23,6 +23,7 @@ const CATEGORIES = [
         level: "all",
         commands: [
             { name: "casino", level: "all" },
+            { name: "leaderboard", level: "all" },
             { name: "blackjack", level: "all" },
             { name: "slots", level: "all" },
             { name: "chess", level: "all" },
@@ -78,6 +79,7 @@ const CATEGORIES = [
             { name: "plot", level: "all" },
             { name: "calc", level: "all" },
             { name: "func", level: "all" },
+            { name: "cmd", level: "all" },
             { name: "pfp", level: "all" },
             { name: "whoami", level: "all" },
             { name: "docs", level: "all" },
@@ -164,8 +166,8 @@ const CATEGORIES = [
 // buildHelp adds whatever prefix the bot is using. a command with no entry here just says which category it's in
 const DETAILS = {
     ai: {
-        about: "Chats with the AI. It follows the group's conversation, and can also draw pictures and write short stories. If web search is on for the bot, the start of your question may be sent to its search server.",
-        usage: ["ai <prompt>", "ai witt (reply to a picture)", "ai <prompt> -voice [uk, es, fr, ja...] [-local]", "ai imagine <description>", "ai story <idea>", "ai setpersonality preset <name>"],
+        about: "Chats with the AI. It follows the group's conversation, and can also draw pictures and write short stories and song lyrics. If web search is on for the bot, the start of your question may be sent to its search server.",
+        usage: ["ai <prompt>", "ai witt (reply to a picture)", "ai <prompt> -voice [uk, es, fr, ja...] [-local]", "ai imagine <description>", "ai story <idea>", "ai genlyrics <prompt>", "ai setpersonality preset <name>"],
     },
     summarise: {
         about: "Summarises some text, a message you reply to, or the last few messages in the group.",
@@ -174,6 +176,10 @@ const DETAILS = {
     casino: {
         about: "Points, ranks and gambling. Everyone has one balance across the whole bot. Game wins and a daily claim earn points, and your points decide your rank from Bronze up to Legend. A moderator turns points on with pointsenabled and gambling with gambleenabled.",
         usage: ["casino", "casino rank [@user]", "casino top", "casino weekly", "casino daily", "casino gamble <amount>", "casino duel @user <amount>", "casino duel accept", "casino give @user <amount>", "casino givepts @user <amount>", "casino givepts <amount> (as a reply)", "casino loan [amount]", "casino repay <amount|all>", "casino invest", "casino invest price <ticker>", "casino invest buy <ticker> <points>", "casino invest sell <ticker> <points|all>", "casino save [points] [time]", "casino withdraw <number>"],
+    },
+    leaderboard: {
+        about: "Who's won the most games, out of the people in this group. Wins count from every group the bot is in. Add a game to see just that one, or weekly for this week only. In a DM it shows your own wins. !top does the same thing.",
+        usage: ["leaderboard", "leaderboard <game>", "leaderboard weekly", "leaderboard <game> weekly"],
     },
     blackjack: {
         about: "A round of blackjack against the bot. Reply hit or stand. Needs casino games turned on in the group. With points turned on you can bet points.",
@@ -248,8 +254,8 @@ const DETAILS = {
         usage: ["translate <language> <text>", "translate <language> (as a reply to a message)"],
     },
     chineseify: {
-        about: "Writes your text in Chinese characters that sound like it. The AI does it, and a built in sound table takes over if the AI fails. Add -ai or -table at the end to pick one yourself.",
-        usage: ["chineseify <text> [-ai|-table]", "chineseify (as a reply to a message)"],
+        about: "Writes your text in Chinese characters that sound like it, using a built in sound table.",
+        usage: ["chineseify <text>", "chineseify (as a reply to a message)"],
     },
     littranslate: {
         about: "Turns Chinese characters into pinyin with tone marks.",
@@ -257,7 +263,7 @@ const DETAILS = {
     },
     tts: {
         about: "Reads text out loud as a voice note with Fish Audio. Pick an accent or language first if you want, otherwise it works out the language itself. Add -local at the end to use the voice on the bot's machine instead, or -nolocal to use Fish Audio when the default has been set to local.",
-        usage: ["tts [accent, language or voice id] <text> [-local|-nolocal]", "tts listaccents (shows every accent and voice number you can use)", "tts setdefault <local|nolocal> (trusted only, picks which voices are used when you give no flag)", "tts ja <english text> (english said with a japanese accent, the english is turned into katakana first)", "tts hi <english text> (english said with an indian accent, it is respelled in devanagari first. works the same for ko ch ru ar te ta ml kn gu mr)", "tts es <english text> -translate (the same for es fr de it pt nl id tr vi, these need -translate because they use the normal alphabet)", "tts hi <text> -asis (reads the text as it is with the local piper voice)", "tts (as a reply to a message)"],
+        usage: ["tts [accent, language or voice id] <text> [-local|-nolocal]", "tts google <text> (uses the Google Translate voice, this one can't go with -local)", "tts listaccents (shows every accent and voice number you can use)", "tts setdefault <local|nolocal> (trusted only, picks which voices are used when you give no flag)", "tts addvoice <name> <fish voice id> (trusted only, saves a Fish Audio voice so tts <name> works everywhere. add the same name again and it becomes name2, name3 and so on)", "tts removevoice <name> (trusted only, removes a voice you added, like bob or bob2)", "tts ja <english text> (english said with a japanese accent, the english is turned into katakana first)", "tts hi <english text> (english said with an indian accent, it is respelled in devanagari first. works the same for ko ch ru ar te ta ml kn gu mr)", "tts es <english text> -translate (the same for es fr de it pt nl id tr vi, these need -translate because they use the normal alphabet)", "tts hi <text> -asis (reads the text as it is with the local piper voice)", "tts (as a reply to a message)"],
     },
     ttssearch: {
         about: "Searches Fish Audio for voices. Reply with a number to get the voice id, then use it with !tts.",
@@ -334,6 +340,10 @@ const DETAILS = {
     func: {
         about: "Defines functions and works them out with exact whole numbers, so recursion like fibonacci works, and ack(m, n) gives the Ackermann function straight away. Put the definitions first and what to work out last, split with ;. It gives up if the answer needs too many steps or gets too big.",
         usage: ["func <definitions>; <expression>"],
+    },
+    cmd: {
+        about: "Makes your own commands and keyword replies for this group in a small language that looks like python. Put the script on the lines under !cmd add. cmd name: makes !name, on \"word\": goes off when someone says that word, even in look-alike letters, and every \"2h\": or at \"21:00\": goes off by itself. on join:, on leave:, on vote: and on mention: go off when those things happen. Scripts can have their own games, shops, money and levels, ask the AI, make stickers and memes, and set reminders. They can only message you privately if you turn it on with !cmd dms on. Anyone can add, edit or delete them, and admins can pick who gets to use one with !cmd access or wipe them all with !cmd clear. A pack is a bunch of commands you can add in one go. Anyone can make one out of their own commands with !cmd pack make, which gives you a token to share, and admins can add or remove them. !cmd bundle does the same thing as !cmd pack. Put -community at the end of !cmd add, !cmd import or !cmd pack add to share it with every group in the community. It's off until a trusted user turns it on for the whole bot, and after that a moderator can turn it off with !mod customcommandsenabled false, which covers the whole community if the group shares its settings.",
+        usage: ["cmd add <name> [-community] (script on the next lines)", "cmd edit <name> (new script on the next lines)", "cmd del <name>", "cmd clear", "cmd access <name> [everyone|admins|tag <tag>]", "cmd list", "cmd source <name>", "cmd test <name> [message] (tries it without sending or saving anything)", "cmd export <name>", "cmd import <token> [new name] [-community]", "cmd packs", "cmd pack add <name or token> [-community]", "cmd pack remove <name>", "cmd pack make <name> <command> [more commands]", "cmd dms [on|off]"],
     },
     whoami: {
         about: "Shows your phone number, your LID and the group ID.",
@@ -472,8 +482,8 @@ const DETAILS = {
         usage: ["flight <flight number>"],
     },
     song: {
-        about: "Sends a song as an mp3 (30 minutes and 50 MB max). Give it some words and it lists 5 youtube matches, then just reply with a number from 1 to 5 (no command) or cancel, or give it a youtube, instagram or tiktok link. A mod can turn it off with !mod downloadsenabled.",
-        usage: ["song <youtube, instagram or tiktok link, or search>"],
+        about: "Sends a song as an mp3 (30 minutes and 50 MB max). Give it some words and it lists 5 youtube matches, then just reply with a number from 1 to 5 (no command) or cancel, or give it a youtube, instagram or tiktok link. Add a number like -192 at the end to pick the quality in kbps. A mod can turn it off with !mod downloadsenabled.",
+        usage: ["song <youtube, instagram or tiktok link, or search> [-64|-96|-128|-160|-192|-256|-320]"],
     },
     warn: {
         about: "Gives someone a warning.",
@@ -580,8 +590,8 @@ const DETAILS = {
         usage: ["ytinfo <youtube link>"],
     },
     video: {
-        about: "Sends a youtube, instagram or tiktok video as an mp4 (10 minutes and 40 MB max, and youtube videos are 480p at most). Give it a link, or some words and it lists 5 matches, then just reply with a number from 1 to 5 (no command) or cancel. A mod can turn it off with !mod downloadsenabled.",
-        usage: ["video <youtube, instagram or tiktok link, or search>"],
+        about: "Sends a youtube, instagram or tiktok video as an mp4 (10 minutes and 40 MB max, and youtube videos are 480p unless you add a quality like -720 at the end). Give it a link, or some words and it lists 5 matches, then just reply with a number from 1 to 5 (no command) or cancel. A mod can turn it off with !mod downloadsenabled.",
+        usage: ["video <youtube, instagram or tiktok link, or search> [-144|-240|-360|-480|-720|-1080]"],
     },
     toimage: {
         about: "Turns a sticker into a normal picture.",
@@ -717,7 +727,7 @@ function buildHelp(argument, who, prefix = "!") {
 const MOD_SETTINGS = [
     "test - Check whether the bot is a group admin",
     "antibadword <true|false>",
-    "antibadwordnosay <true|false>",
+    "antibadwordsay <true|false>",
     "antibadwordreport <true|false>",
     "badwordlog <silent|info|debug>",
     "badwordthreshold <0.5-0.99|default> (trusted only)",
@@ -730,6 +740,7 @@ const MOD_SETTINGS = [
     "pointsenabled <true|false>",
     "gambleenabled <true|false>",
     "hotpotatoenabled <true|false>",
+    "customcommandsenabled <true|false>",
     "downloadsenabled <true|false>",
     "trustedonly <true|false>",
     "aienabled <true|false>",
@@ -740,7 +751,7 @@ const MOD_SETTINGS = [
     "spamcounts <all|messages|stickers|media>",
     "raidmode <on|off>",
     "disablelinking <true|false>",
-    "disablelinkingnosay <true|false>",
+    "disablelinkingsay <true|false>",
     "linkblocklist <add|remove|clear> <domain>",
     "linkwhitelist <add|remove|clear> <domain>",
     "linkexempt <true|false>",
@@ -757,4 +768,8 @@ const MOD_SETTINGS = [
     "menudeletetime <0|15-60>",
 ];
 
-module.exports = { buildHelp, CATEGORIES, DETAILS, MOD_SETTINGS };
+function modSettings(customCommands) {
+    return MOD_SETTINGS.filter(line => customCommands || !line.startsWith("customcommandsenabled"));
+}
+
+module.exports = { buildHelp, CATEGORIES, DETAILS, modSettings };

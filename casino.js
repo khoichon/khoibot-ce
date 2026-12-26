@@ -5,6 +5,7 @@ const { reply } = require("./utils.js");
 const lockdown = require("./lockdown.js");
 const { log } = require("./logging.js");
 const { keepBrokenCopy } = require("./backup.js");
+const { writeBehind } = require("./writebehind.js");
 const { getQuote } = require("./stockprices.js");
 
 const STATE_FILE = process.env.CASINO_STATE_FILE || path.join(__dirname, "casino-state.json");
@@ -39,6 +40,26 @@ const DUEL_TTL_MS = 60 * 1000;
 const WEEKLY_PRIZES = [500, 300, 150];
 const SG_OFFSET_MS = 8 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+const GAME_NAMES = {
+    anagram: "anagram",
+    blackjack: "blackjack",
+    chess: "chess",
+    connect4: "connect 4",
+    crossword: "crossword",
+    decrypt: "decrypt",
+    duel: "duel",
+    hangman: "hangman",
+    math: "math",
+    minesweeper: "minesweeper",
+    numguess: "number guessing",
+    rps: "rock paper scissors",
+    tournament: "tournament",
+    trivia: "trivia",
+    ttt: "tic-tac-toe",
+    wordchain: "word chain",
+    wordle: "wordle"
+};
 
 const SLOT_PAYOUTS = { triple7: 15, triple: 5, pair: 1.5 };
 
@@ -97,9 +118,11 @@ function saveNow() {
     }
 }
 
+const scheduleSave = writeBehind(saveNow);
+
 function saveSoon() {
     dirty = true;
-    saveNow();
+    scheduleSave();
 }
 
 function tag(jid) {
@@ -358,6 +381,50 @@ function timeLeftText(ms) {
     return `${rest}m`;
 }
 
+function weekLeftText() {
+    return timeLeftText(weekStartOf() + 7 * DAY_MS - Date.now());
+}
+
+function gameWins() {
+    const current = weekId();
+    if (!data.gameWins) {
+        data.gameWins = { wins: {}, chain: null, weekId: current, weekly: {}, weeklyChain: null };
+    }
+    if (data.gameWins.weekId !== current) {
+        Object.assign(data.gameWins, { weekId: current, weekly: {}, weeklyChain: null });
+        saveSoon();
+    }
+    return data.gameWins;
+}
+
+function withoutDevice(jid) {
+    return String(jid).replace(/:\d+(?=@)/, "");
+}
+
+function recordWin(jid, kind) {
+    const game = kind.replace(/bot$/, "");
+    if (!jid || !Object.hasOwn(GAME_NAMES, game)) {
+        return;
+    }
+    const id = withoutDevice(jid);
+    const { wins, weekly } = gameWins();
+    for (const table of [wins, weekly]) {
+        table[id] ||= {};
+        table[id][game] = (table[id][game] || 0) + 1;
+    }
+    saveSoon();
+}
+
+function recordChain(count, players) {
+    const saved = gameWins();
+    for (const key of ["chain", "weeklyChain"]) {
+        if (count > (saved[key]?.count || 0)) {
+            saved[key] = { count, players: [...new Set([...players].map(withoutDevice))] };
+            saveSoon();
+        }
+    }
+}
+
 async function send(sock, chatId, text, mentions = []) {
     try {
         await sock.sendMessage(chatId, { text, mentions });
@@ -444,6 +511,7 @@ function basePoints(kind, detail = {}) {
 }
 
 async function award(sock, chatId, jid, kind, detail = {}) {
+    recordWin(jid, kind);
     if (lockdown.casinoClosedUntil() || !enabled(chatId) || !jid) {
         return 0;
     }
@@ -621,11 +689,10 @@ async function showWeekly(sock, chatId) {
         .filter(([, gained]) => gained > 0)
         .sort((a, b) => b[1] - a[1])
         .slice(0, 5);
-    const left = weekStartOf() + 7 * DAY_MS - Date.now();
     const prizes = WEEKLY_PRIZES.map((prize, index) => `${ordinal(index + 1)} ${format(prize)}`).join(", ");
     const lines = list.map(([jid, gained], index) => `${index + 1}. ${tag(jid)} +${format(gained)}`);
     const body = lines.length ? lines.join("\n") : "Nobody has gained points this week yet.";
-    await send(sock, chatId, `This week's top earners (resets in ${timeLeftText(left)})\n${body}\nPrizes: ${prizes}.`, list.map(([jid]) => jid));
+    await send(sock, chatId, `This week's top earners (resets in ${weekLeftText()})\n${body}\nPrizes: ${prizes}.`, list.map(([jid]) => jid));
 }
 
 async function claimDaily(sock, chatId, jid) {
@@ -717,6 +784,7 @@ async function duel(sock, msg, chatId, jid, args, commandPrefix) {
         const loser = fromWins ? pending.to : pending.from;
         const won = change(chatId, winner, pending.amount);
         const lost = change(chatId, loser, -pending.amount);
+        recordWin(winner, "duel");
         const notes = [tierNote(won) && `${tag(winner)} ${tierNote(won)}`, tierNote(lost) && `${tag(loser)} ${tierNote(lost)}`].filter(Boolean);
         await send(
             sock,
@@ -1318,8 +1386,111 @@ async function handleCasino(sock, msg, { chatId, senderJid, text, isGroup, trust
     await reply(sock, msg, `Usage: ${commandPrefix}casino [rank [@user]|top|weekly|daily|gamble <amount>|duel @user <amount>|give @user <amount>|givepts @user <amount>|loan [amount]|repay <amount|all>|invest|save|withdraw]`);
 }
 
+function winCount(table, ids, game) {
+    let total = 0;
+    for (const id of ids) {
+        for (const [name, count] of Object.entries(table[id] || {})) {
+            if (!game || name === game) {
+                total += count;
+            }
+        }
+    }
+    return total;
+}
+
+function plural(count, word) {
+    return `${format(count)} ${word}${count === 1 ? "" : "s"}`;
+}
+
+async function showGroupWins(sock, msg, chatId, { table, chain, game, weekly }) {
+    let members;
+    try {
+        members = (await sock.groupMetadata(chatId)).participants
+            .map(member => [...new Set([member.id, member.lid, member.phoneNumber, member.jid].filter(Boolean).map(withoutDevice))]);
+    } catch (error) {
+        log.error("casino", "Could not get the group members for the leaderboard:", error);
+        await reply(sock, msg, "I couldn't check who's in this group right now. Try again in a bit.");
+        return;
+    }
+
+    const list = members
+        .map(ids => ({ jid: ids[0], wins: winCount(table, ids, game) }))
+        .filter(entry => entry.wins > 0)
+        .sort((a, b) => b.wins - a.wins)
+        .slice(0, 10);
+    const mentions = list.map(entry => entry.jid);
+    const lines = list.length
+        ? [
+            `Most ${game ? GAME_NAMES[game] : "game"} wins${weekly ? ` this week (resets in ${weekLeftText()})` : ""}`,
+            ...list.map((entry, index) => `${index + 1}. ${tag(entry.jid)} - ${plural(entry.wins, "win")}`)
+        ]
+        : [`Nobody here has won ${game ? `a ${GAME_NAMES[game]} game` : "any games"}${weekly ? " this week" : ""} yet.`];
+    if (chain) {
+        const players = members.filter(ids => ids.some(id => chain.players.includes(id))).map(ids => ids[0]);
+        lines.push(`Longest chain${weekly ? " this week" : ""}: ${plural(chain.count, "word")}${players.length ? `, played by ${players.map(tag).join(", ")}` : ""}.`);
+        mentions.push(...players);
+    }
+    await send(sock, chatId, lines.join("\n"), [...new Set(mentions)]);
+}
+
+async function showOwnWins(sock, msg, { table, chain, game, weekly }) {
+    const mine = [msg.key.remoteJid, msg.key.remoteJidAlt].filter(Boolean).map(withoutDevice);
+    const when = weekly ? " this week" : "";
+    const wins = winCount(table, mine, game);
+    const lines = [];
+    if (wins) {
+        const ahead = Object.keys(table).filter(id => !mine.includes(id) && winCount(table, [id], game) > wins).length;
+        lines.push(`You've got ${plural(wins, `${game ? GAME_NAMES[game] : "game"} win`)}${when}, ${ordinal(ahead + 1)} on the whole bot.`);
+        if (!game) {
+            const each = Object.keys(GAME_NAMES)
+                .map(name => ({ name, count: winCount(table, mine, name) }))
+                .filter(entry => entry.count > 0)
+                .sort((a, b) => b.count - a.count);
+            lines.push(each.map(entry => `${GAME_NAMES[entry.name]}: ${format(entry.count)}`).join(", "));
+        }
+    } else {
+        lines.push(`You haven't won ${game ? `a ${GAME_NAMES[game]} game` : "any games"}${when} yet.`);
+    }
+    if (chain) {
+        lines.push(`Longest chain${when}: ${plural(chain.count, "word")}${chain.players.some(id => mine.includes(id)) ? ", and you were in it" : ""}.`);
+    }
+    await reply(sock, msg, lines.join("\n"));
+}
+
+async function handleLeaderboard(sock, msg, { chatId, text, isGroup, commandPrefix }) {
+    if (isGroup && !getGroupSetting(chatId, "gamesenabled")) {
+        await reply(sock, msg, "A moderator has disabled games in this group.");
+        return;
+    }
+
+    const words = text.trim().toLowerCase().split(/\s+/).slice(1);
+    const weekly = words.includes("weekly");
+    const squash = name => name.replace(/[^a-z0-9]/g, "");
+    const wanted = words.filter(word => word !== "weekly").join("");
+    const game = wanted ? Object.keys(GAME_NAMES).find(name => [name, squash(GAME_NAMES[name])].includes(squash(wanted))) : null;
+    if (wanted && !game) {
+        await reply(sock, msg, `I don't keep score for that one. Usage: ${commandPrefix}leaderboard [game] [weekly]\nGames: ${Object.keys(GAME_NAMES).join(", ")}`);
+        return;
+    }
+
+    const saved = gameWins();
+    const view = {
+        table: weekly ? saved.weekly : saved.wins,
+        chain: game === "wordchain" ? (weekly ? saved.weeklyChain : saved.chain) : null,
+        game,
+        weekly
+    };
+    if (isGroup) {
+        await showGroupWins(sock, msg, chatId, view);
+    } else {
+        await showOwnWins(sock, msg, view);
+    }
+}
+
 const COMMANDS = {
-    "!casino": handleCasino
+    "!casino": handleCasino,
+    "!leaderboard": handleLeaderboard,
+    "!top": handleLeaderboard
 };
 
 module.exports = {
@@ -1328,6 +1499,8 @@ module.exports = {
     gambleEnabled,
     betsAllowed,
     award,
+    recordWin,
+    recordChain,
     trickle,
     balance,
     startPoints,

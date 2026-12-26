@@ -101,6 +101,7 @@ function defaultGroupSettings() {
         // !ai works in every chat until someone turns it off with !mod toggleai
         toggleai: true,
         drunkmode: false,
+        customcommands: null,
         antispam: false,
         spamaction: "warn",
         spamduration: 5 * 60 * 1000,
@@ -298,6 +299,8 @@ function normalizeGroupSettings(raw) {
     settings.toggleai = coerceBoolean(raw.toggleai, true);
 
     settings.drunkmode = coerceBoolean(raw.drunkmode, false);
+
+    settings.customcommands = coerceBoolean(raw.customcommands, null);
 
     settings.gametimer =
         Number.isInteger(raw.gametimer) && raw.gametimer >= 10 && raw.gametimer <= 3600

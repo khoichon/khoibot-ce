@@ -1,14 +1,15 @@
-const { CATEGORIES, DETAILS, MOD_SETTINGS } = require("./help.js");
+const { CATEGORIES, DETAILS, modSettings } = require("./help.js");
 const { reply } = require("./utils.js");
 const { log, describeGroup } = require("./logging.js");
 
-const NEVER = new Set(["special", "blacklist", "antiban", "messagedelay", "messagecooldown", "groupcooldown", "bot", "menu"]);
+const NEVER = new Set(["special", "blacklist", "antiban", "messagedelay", "messagecooldown", "groupcooldown", "bot", "menu", "cmd"]);
 const HELP_ENTRY = { name: "help", confirm: false, detail: { usage: ["help", "help <command>"], about: "Shows the help menu, or details about one command." } };
 const AI_SUBCOMMANDS = {
     imagine: { usage: "ai imagine <description>", about: "Draws a picture.", confirm: false },
     describeimage: { usage: "ai describeimage (as a reply to a picture)", about: "Says what is in a picture.", confirm: false },
     witt: { usage: "ai witt (as a reply to a picture)", about: "Reads the text in a picture.", confirm: false },
     story: { usage: "ai story <idea>", about: "Writes a short story.", confirm: false },
+    genlyrics: { usage: "ai genlyrics <prompt>", about: "Writes song lyrics.", confirm: false },
     model: { usage: "ai model <name|default>", about: "Picks the ai model for this chat.", confirm: true },
     setpersonality: { usage: "ai setpersonality preset <name>; !ai setpersonality <description>; !ai setpersonality reset", about: "Changes how the ai talks in this chat.", confirm: true },
     forget: { usage: "ai forget", about: "Makes the ai forget this chat's conversation.", confirm: true }
@@ -16,6 +17,7 @@ const AI_SUBCOMMANDS = {
 const SUBCOMMAND_WORDS = {
     imagine: /\b(imagine|draw|drawing|picture|image|paint|generate|art|illustrat\w*|photo|sketch|render)\b/i,
     story: /\b(story|stories|tale|write|narrat\w*)\b/i,
+    genlyrics: /\b(lyrics?|songs?|rap|verses?|chorus|jingle)\b/i,
     describeimage: /\b(describe|picture|image|photo|what('s| is)? (in|on))\b/i,
     witt: /\b(read|text|ocr|words|say|says)\b/i
 };
@@ -60,7 +62,7 @@ function catalog(who) {
         return `${usage}${confirm ? " (confirm)" : ""}: ${detail?.about || ""}`.trim();
     });
     if (commandList(who).some(item => item.name === "mod")) {
-        lines.push(`!mod can change these group settings: ${MOD_SETTINGS.join("; ")}`);
+        lines.push(`!mod can change these group settings: ${modSettings(who.customCommands).join("; ")}`);
     }
     for (const sub of Object.values(AI_SUBCOMMANDS)) {
         lines.push(`!${sub.usage}${sub.confirm ? " (confirm)" : ""}: ${sub.about}`);
@@ -223,7 +225,7 @@ const STOP_GAME = /\bstop\s+(?:playing\s+)?((?:(?:the|this|that|our|my|a)\s+)?(?
 const CLAUSE_BREAK = /[.!?;]+(?=\s|$)|\n|,|\bbut\b|\binstead\b/i;
 const NO_COMMANDS = /\b(?:run|running|use|using|execute|trigger|do|doing)\s+(?:(?:any|a|the|bot|more)\s+)?(?:commands?|anything)\b/i;
 const FORGET = /\bforget\s+(?:(?:our|this|the)\s+(?:conversation|chat)|everything)\b/i;
-const PAYLOAD = /\b(translate|tts|ts|tscss|quote|drunkify|summari[sz]e|say|setpersonality|story|imagine|write)\b[\s\S]*/i;
+const PAYLOAD = /\b(translate|tts|ts|tscss|quote|drunkify|summari[sz]e|say|setpersonality|story|genlyrics|imagine|write)\b[\s\S]*/i;
 const OTHER_NAMES = { coin: "coin|heads or tails", roll: "roll|dice", ttt: "ttt|tic.?tac.?toe", connect4: "connect ?(?:4|four)", imagine: "imagine|draw" };
 
 function aimedAtCommand(word) {
@@ -347,7 +349,7 @@ function check(command, who, replied, said = "") {
         const wanted = SUBCOMMAND_WORDS[second.toLowerCase()];
         if (wanted && !wanted.test(said)) {
             const rest = words.slice(2).join(" ").trim();
-            return ["imagine", "story"].includes(second.toLowerCase()) && rest ? { text: `!ai ${rest}`, confirm: false } : null;
+            return ["imagine", "story", "genlyrics"].includes(second.toLowerCase()) && rest ? { text: `!ai ${rest}`, confirm: false } : null;
         }
         const rest = words.slice(2).join(" ").trim();
         if (!rest && BARE_QUERIES.has(second.toLowerCase())) return { text: `!${text}`, confirm: false };
@@ -396,9 +398,10 @@ async function run(sock, msg, commands, prefix, known) {
             messageTimestamp: Math.floor(Date.now() / 1000),
             pushName: msg.pushName,
             fromAi: true,
-            aiDepth: (msg.aiDepth || 0) + 1
+            aiDepth: (msg.aiDepth || 0) + 1,
+            ...(msg.fromScript ? { fromScript: true, notTrusted: msg.notTrusted, notAdmin: msg.notAdmin } : {})
         };
-        log.info("ai", `Running "${text}" for ${msg.pushName || digits(msg.key.participant)} in ${describeGroup(msg.key.remoteJid)}`);
+        log.info(msg.fromScript ? "cmd" : "ai", `Running "${text}" for ${msg.pushName || digits(msg.key.participant)} in ${describeGroup(msg.key.remoteJid)}`);
         sock.ev.emit("messages.upsert", { messages: [fake], type: "notify" });
     });
 }
@@ -469,4 +472,4 @@ async function confirm(sock, msg, { chatId, text }) {
     return false;
 }
 
-module.exports = { refusal, mayRun, wantsTool, toolFor, fromTool, aiSubcommandOk, argumentsOk, toolFromText, TOOL_NOTE, catalog, wantsCatalog, coveredByCommand, split, bareCommand, plan, confirm };
+module.exports = { refusal, mayRun, wantsTool, toolFor, fromTool, aiSubcommandOk, argumentsOk, toolFromText, TOOL_NOTE, catalog, wantsCatalog, coveredByCommand, split, bareCommand, plan, run, confirm };

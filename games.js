@@ -204,7 +204,7 @@ function restoreMoreGames(sock, saved) {
         ttt: game => ({ key: "timeout", message: game.status === "lobby" ? "Nobody joined, so the tic-tac-toe lobby closed." : "Time is up, so the tic-tac-toe game ended." }),
         connect4: game => ({ key: "timeout", message: game.status === "lobby" ? "Nobody joined, so the connect 4 lobby closed." : "Time is up, so the connect 4 game ended." }),
         blackjack: () => ({ key: "idleTimeout", message: "The blackjack game has timed out and ended." }),
-        wordchain: () => ({ key: "idleTimeout", message: "The word chain has ended because nobody replied in time.", reveal: wordChainEnded }),
+        wordchain: () => ({ key: "idleTimeout", message: "The word chain has ended because nobody replied in time.", reveal: wordChainFinished }),
         minesweeper: () => ({ key: "idleTimeout", message: "The minesweeper game has ended because nobody played in time.", reveal: minesweeperEnded }),
         crossword: () => ({ key: "idleTimeout", message: "The crossword has ended because nobody answered in time.", reveal: crosswordEnded }),
         hangman: () => ({ key: "timeout", message: "Time is up, so the hangman game ended.", reveal: game => `The word was "${game.word}".` }),
@@ -1508,9 +1508,8 @@ function armTimer(sock, games, groupId, game, ms, message, revealAnswer, key = "
         games.delete(groupId);
         clearGameTimers(game);
         try {
-            await sock.sendMessage(groupId, {
-                text: message + (revealAnswer ? ` ${revealAnswer(game)}` : "")
-            });
+            const text = message + (revealAnswer ? ` ${revealAnswer(game)}` : "");
+            await sock.sendMessage(groupId, { text, ...(game.winnerJid ? { mentions: [game.winnerJid] } : {}) });
         } catch (error) {
             log.error("games", "Error sending game timeout message:", error);
         }
@@ -1716,6 +1715,7 @@ async function handleRps(sock, msg, ctx) {
     let result = "It's a tie.";
     if (RPS_BEATS[choice] === botChoice) {
         result = "You win.";
+        casino.recordWin(ctx.senderJid, "rps");
     } else if (RPS_BEATS[botChoice] === choice) {
         result = "I win.";
     }
@@ -2966,17 +2966,21 @@ async function finishBlackjack(sock, msg, game, bust) {
     } else {
         verdict = "It is a tie. Nobody wins this round.";
     }
+    const won = verdict.includes("You win.");
+    if (won) {
+        casino.recordWin(game.starterJid, "blackjack");
+    }
     const lines = [
         `Your hand: ${showHand(game.player)} (${player})`,
         `Dealer: ${showHand(game.dealer)} (${dealer})`,
         verdict
     ];
     if (game.bet) {
-        const returned = verdict.includes("You win.") ? game.bet * 2 : verdict.startsWith("It is a tie") ? game.bet : 0;
+        const returned = won ? game.bet * 2 : verdict.startsWith("It is a tie") ? game.bet : 0;
         lines.push(casino.settleBet(msg.key.remoteJid, game.starterJid, game.bet, returned, game.betTier));
     }
     await reply(sock, msg, lines.join("\n"));
-    eggs.blackjack(sock, msg, { chatId: msg.key.remoteJid, senderJid: game.starterJid, won: verdict.includes("You win.") });
+    eggs.blackjack(sock, msg, { chatId: msg.key.remoteJid, senderJid: game.starterJid, won });
 }
 
 function cardValue(card) {
@@ -3093,6 +3097,9 @@ async function handleBlackjack(sock, msg, ctx) {
 
     if (handTotal(newGame.player) === 21) {
         const dealerNatural = handTotal(newGame.dealer) === 21;
+        if (!dealerNatural) {
+            casino.recordWin(senderJid, "blackjack");
+        }
         await reply(
             sock,
             msg,
@@ -3223,6 +3230,15 @@ function wordChainEnded(game) {
     return `${game.count} ${game.count === 1 ? "word was" : "words were"} chained.`;
 }
 
+function wordChainFinished(game) {
+    if (!(game.players?.size > 1)) {
+        return wordChainEnded(game);
+    }
+    game.winnerJid = game.lastJid;
+    casino.recordWin(game.winnerJid, "wordchain");
+    return `${wordChainEnded(game)} ${tag(game.winnerJid)} got the last word in and wins.`;
+}
+
 const hintingNow = new WeakSet();
 
 async function wordChainHintWord(game) {
@@ -3332,6 +3348,8 @@ async function handleWordChain(sock, msg, ctx) {
         letter: WORDCHAIN_START_LETTERS[randomInt(0, WORDCHAIN_START_LETTERS.length - 1)],
         used: new Set(),
         count: 0,
+        players: new Set(),
+        lastJid: null,
         starterIds: senderIds(msg),
         idleTimeout: null
     };
@@ -3351,7 +3369,7 @@ function armWordChainTimer(sock, chatId, game) {
         game,
         WORDCHAIN_IDLE_MS,
         "The word chain has ended because nobody replied in time.",
-        wordChainEnded,
+        wordChainFinished,
         "idleTimeout"
     );
 }
@@ -3385,6 +3403,10 @@ async function handleWordChainAnswer(sock, msg, chatId, senderJid, text) {
     game.used.add(word);
     game.count++;
     game.letter = word[word.length - 1];
+    game.players ||= new Set();
+    game.players.add(senderJid);
+    game.lastJid = senderJid;
+    casino.recordChain(game.count, game.players);
     await armAfterSend(wordChainGames, chatId, game, "idleTimeout",
         () => reply(sock, msg, wordChainText(game)),
         () => armWordChainTimer(sock, chatId, game));
@@ -3687,6 +3709,7 @@ async function handleMinesweeperAnswer(sock, msg, chatId, senderJid, text) {
             clearGameTimers(game);
             minesweeperGames.delete(chatId);
             await sendMinesweeper(sock, chatId, game, tag(senderJid) + " found every mine!", true, [senderJid]);
+            casino.recordWin(senderJid, "minesweeper");
             return true;
         }
         await armAfterSend(minesweeperGames, chatId, game, "idleTimeout",
@@ -5360,4 +5383,4 @@ async function handleCommandNow(sock, msg, { chatId, senderJid, text, isGroup, t
     return false;
 }
 
-module.exports = { handleAnswer, handleCommand, restoreGames, saveGames };
+module.exports = { handleAnswer, handleCommand, restoreGames, saveGames, randomInt, newDeck, cardValue, RPS_CHOICES, RPS_BEATS };

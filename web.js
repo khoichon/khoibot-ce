@@ -262,6 +262,11 @@ function pinnedFetch(url, address, { method = "GET", headers = {}, timeout = FET
                 }
             }
         }, res => {
+            if (res.statusCode < 200 || res.statusCode > 599) {
+                res.destroy();
+                reject(new UserError(`That site answered ${res.statusCode}.`));
+                return;
+            }
             const answerHeaders = new Headers();
             for (const [name, value] of Object.entries(res.headers)) {
                 for (const item of [].concat(value)) {
@@ -1281,6 +1286,22 @@ const SOCIAL_HOSTS = new Set(["instagram.com", "www.instagram.com", "tiktok.com"
 const MAX_AUDIO_SECONDS = 30 * 60;
 const MAX_AUDIO_BYTES = 50 * 1024 * 1024;
 const YTDLP_TIMEOUT_MS = 2 * 60 * 1000;
+const VIDEO_QUALITIES = [144, 240, 360, 480, 720, 1080];
+const SONG_QUALITIES = [64, 96, 128, 160, 192, 256, 320];
+
+function takeQuality(input, qualities) {
+    const match = /(?:^|\s)-(\d{2,4})[pk]?$/i.exec(input);
+    const quality = match ? Number(match[1]) : 0;
+    if (!qualities.includes(quality)) {
+        return { input };
+    }
+    return { input: input.slice(0, match.index).trim(), quality };
+}
+
+function lowerQuality(quality, qualities) {
+    const lower = qualities.filter(other => other < quality).pop();
+    return lower ? ` A lower quality like -${lower} might fit.` : "";
+}
 
 async function youtubeTarget(input) {
     if (/^https?:\/\//i.test(input)) {
@@ -1340,7 +1361,7 @@ function pickKey(ctx) {
     return `${ctx.chatId}:${ctx.senderJid}`;
 }
 
-async function chooseVideo(sock, msg, ctx, kind, input) {
+async function chooseVideo(sock, msg, ctx, kind, input, quality) {
     const key = pickKey(ctx);
     if (/^https?:\/\//i.test(input)) {
         pending.delete(key);
@@ -1383,28 +1404,56 @@ async function chooseVideo(sock, msg, ctx, kind, input) {
                 pending.delete(oldKey);
             }
         }
-        pending.set(key, { kind, videos, expires: Date.now() + PICK_TTL_MS });
+        pending.set(key, { kind, videos, quality, expires: Date.now() + PICK_TTL_MS });
     } finally {
         choosing.delete(key);
     }
     return null;
 }
 
-async function runYtdlp(args, { search = false } = {}) {
+function watchSize(running, dir, maxBytes) {
+    const watcher = { tooBig: false, stop: () => clearInterval(timer) };
+    const timer = setInterval(async () => {
+        try {
+            let total = 0;
+            for (const name of await fs.promises.readdir(dir)) {
+                total += (await fs.promises.stat(path.join(dir, name))).size;
+            }
+            if (total > maxBytes) {
+                watcher.tooBig = true;
+                running.child.kill();
+            }
+        } catch { }
+    }, 500);
+    return watcher;
+}
+
+async function runYtdlp(args, { search = false, tries = 3, dir, maxBytes, tooBig } = {}) {
+    const running = execFileAsync(process.env.YTDLP_PATH || "yt-dlp", ["--ignore-config", "--no-warnings", ...(search ? [] : ["--no-playlist"]), ...args], {
+        timeout: YTDLP_TIMEOUT_MS,
+        maxBuffer: 10 * 1024 * 1024
+    });
+    const watcher = dir ? watchSize(running, dir, maxBytes) : null;
     try {
-        const { stdout } = await execFileAsync(process.env.YTDLP_PATH || "yt-dlp", ["--ignore-config", "--no-warnings", ...(search ? [] : ["--no-playlist"]), ...args], {
-            timeout: YTDLP_TIMEOUT_MS,
-            maxBuffer: 10 * 1024 * 1024
-        });
+        const { stdout } = await running;
         return stdout;
     } catch (error) {
+        if (watcher?.tooBig) {
+            throw new UserError(tooBig);
+        }
         if (error.code === "ENOENT") {
             throw new UserError("yt-dlp is not installed on the bot's machine yet.");
         }
         if (error.killed) {
             throw new UserError("That took too long. Please try again later.");
         }
+        if (tries > 1 && /HTTP Error 403/.test(error.stderr || "")) {
+            log.warn("web", "YouTube answered 403, trying again");
+            return await runYtdlp(args, { search, tries: tries - 1, dir, maxBytes, tooBig });
+        }
         throw error;
+    } finally {
+        watcher?.stop();
     }
 }
 
@@ -1413,24 +1462,12 @@ async function runLux(args, { dir, maxBytes } = {}) {
         timeout: YTDLP_TIMEOUT_MS,
         maxBuffer: 10 * 1024 * 1024
     });
-    let tooBig = false;
-    const watcher = dir ? setInterval(async () => {
-        try {
-            let total = 0;
-            for (const name of await fs.promises.readdir(dir)) {
-                total += (await fs.promises.stat(path.join(dir, name))).size;
-            }
-            if (total > maxBytes) {
-                tooBig = true;
-                running.child.kill();
-            }
-        } catch { }
-    }, 500) : null;
+    const watcher = dir ? watchSize(running, dir, maxBytes) : null;
     try {
         const { stdout } = await running;
         return stdout;
     } catch (error) {
-        if (tooBig) {
+        if (watcher?.tooBig) {
             throw new UserError("That video is too big (" + Math.round(maxBytes / 1024 / 1024) + " MB maximum).");
         }
         if (error.code === "ENOENT") {
@@ -1441,9 +1478,7 @@ async function runLux(args, { dir, maxBytes } = {}) {
         }
         throw error;
     } finally {
-        if (watcher) {
-            clearInterval(watcher);
-        }
+        watcher?.stop();
     }
 }
 
@@ -1575,19 +1610,22 @@ async function handleDownloadVideo(sock, msg, ctx) {
     if (!await downloadsAllowed(sock, msg, ctx)) {
         return;
     }
-    const input = argsOf(ctx.text);
+    const { input, quality } = takeQuality(argsOf(ctx.text), VIDEO_QUALITIES);
     if (!input) {
-        return usage(sock, msg, ctx, "video <youtube, instagram or tiktok link, or search>");
+        return usage(sock, msg, ctx, "video <youtube, instagram or tiktok link, or search> [-144|-240|-360|-480|-720|-1080]");
     }
     checkLength(input);
-    const target = await chooseVideo(sock, msg, ctx, "video", input);
+    const target = await chooseVideo(sock, msg, ctx, "video", input, quality);
     if (!target) {
         return;
     }
-    return sendVideo(sock, msg, target);
+    if (quality && isSocialLink(target)) {
+        throw new UserError("Picking a quality only works for youtube videos, so leave that off for this one.");
+    }
+    return sendVideo(sock, msg, target, undefined, undefined, quality);
 }
 
-async function sendVideo(sock, msg, target, onSent, beforeSend) {
+async function sendVideo(sock, msg, target, onSent, beforeSend, quality) {
     if (busy.video) {
         return reply(sock, msg, "I am still downloading another video. Please wait a moment.");
     }
@@ -1604,25 +1642,28 @@ async function sendVideo(sock, msg, target, onSent, beforeSend) {
             onSent?.();
             return;
         }
+        const height = quality || 480;
+        const hint = lowerQuality(height, VIDEO_QUALITIES);
         const stdout = await runYtdlp([
             "--match-filter", `duration<=${MAX_VIDEO_SECONDS}`,
             "--max-filesize", String(MAX_VIDEO_BYTES),
-            "-f", "bv*[height<=480][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/b[height<=480][vcodec^=avc1][ext=mp4]/b[vcodec^=avc1][ext=mp4]",
+            "-f", `bv*[height<=${height}][vcodec^=avc1][protocol^=m3u8]+ba[protocol^=m3u8]/bv*[height<=${height}][vcodec^=avc1][ext=mp4]+ba[ext=m4a]/b[height<=${height}][vcodec^=avc1][ext=mp4]/b[vcodec^=avc1][ext=mp4]`,
             "--merge-output-format", "mp4",
-            "--print", "%(title)s\t%(duration)s\t%(view_count)s", "--no-simulate",
+            "--print", "%(title)s\t%(duration)s\t%(view_count)s\t%(height)s", "--no-simulate",
             "-o", path.join(dir, "video.%(ext)s"),
             "--", target
-        ]);
+        ], { dir, maxBytes: MAX_VIDEO_BYTES * 2, tooBig: `That video is too big (40 MB maximum).${hint}` });
 
         const file = (await fs.promises.readdir(dir)).find(name => name.endsWith(".mp4"));
         const video = file ? await fs.promises.readFile(path.join(dir, file)) : null;
         if (!video || video.length > MAX_VIDEO_BYTES) {
-            throw new UserError("That video is too long or too big (10 minutes and 40 MB maximum).");
+            throw new UserError(`That video is too long or too big (10 minutes and 40 MB maximum).${quality ? hint : ""}`);
         }
-        const [title, seconds, views] = (stdout.trim().split("\n").pop() || "").split("\t");
+        const [title, seconds, views, shownHeight] = (stdout.trim().split("\n").pop() || "").split("\t");
         const lines = [shorten(title, 100)];
         if (Number(seconds) > 0) lines.push(`Duration: ${clock(Number(seconds))}`);
         if (views && views !== "NA") lines.push(`Views: ${number(views)}`);
+        if (quality && Number(shownHeight) > 0) lines.push(`Quality: ${shownHeight}p`);
         await beforeSend?.();
         await sock.sendMessage(msg.key.remoteJid, { video, mimetype: "video/mp4", caption: lines.join("\n") }, { quoted: msg });
         onSent?.();
@@ -1636,19 +1677,19 @@ async function handleSong(sock, msg, ctx) {
     if (!await downloadsAllowed(sock, msg, ctx)) {
         return;
     }
-    const input = argsOf(ctx.text);
+    const { input, quality } = takeQuality(argsOf(ctx.text), SONG_QUALITIES);
     if (!input) {
-        return usage(sock, msg, ctx, "song <youtube, instagram or tiktok link, or search>");
+        return usage(sock, msg, ctx, "song <youtube, instagram or tiktok link, or search> [-64|-96|-128|-160|-192|-256|-320]");
     }
     checkLength(input);
-    const target = await chooseVideo(sock, msg, ctx, "song", input);
+    const target = await chooseVideo(sock, msg, ctx, "song", input, quality);
     if (!target) {
         return;
     }
-    return sendSong(sock, msg, target);
+    return sendSong(sock, msg, target, undefined, quality);
 }
 
-async function sendSong(sock, msg, target, onSent) {
+async function sendSong(sock, msg, target, onSent, quality) {
     if (busy.audio) {
         return reply(sock, msg, "I am still downloading another song. Please wait a moment.");
     }
@@ -1661,7 +1702,7 @@ async function sendSong(sock, msg, target, onSent) {
             const social = await luxDownload(target, dir, { maxBytes: MAX_VIDEO_BYTES, maxSeconds: MAX_AUDIO_SECONDS });
             const mp3 = path.join(dir, "social.mp3");
             try {
-                await execFileAsync("ffmpeg", ["-y", "-v", "error", "-protocol_whitelist", "file", "-i", social.file, "-vn", "-ac", "2", "-b:a", "128k", mp3], { timeout: YTDLP_TIMEOUT_MS });
+                await execFileAsync("ffmpeg", ["-y", "-v", "error", "-protocol_whitelist", "file", "-i", social.file, "-vn", "-ac", "2", "-b:a", `${quality || 128}k`, mp3], { timeout: YTDLP_TIMEOUT_MS });
             } catch (error) {
                 if (error.code === "ENOENT") {
                     throw new UserError("ffmpeg is not installed on the bot's machine yet.");
@@ -1682,7 +1723,8 @@ async function sendSong(sock, msg, target, onSent) {
         const stdout = await runYtdlp([
             "--match-filter", `duration<=${MAX_AUDIO_SECONDS}`,
             "--max-filesize", String(MAX_AUDIO_BYTES),
-            "-x", "--audio-format", "mp3", "--audio-quality", "5",
+            "-f", "ba[protocol^=m3u8]/ba/b",
+            "-x", "--audio-format", "mp3", "--audio-quality", quality ? `${quality}K` : "5",
             "--print", "title", "--no-simulate",
             "-o", path.join(dir, "audio.%(ext)s"),
             "--", target
@@ -1693,6 +1735,9 @@ async function sendSong(sock, msg, target, onSent) {
             throw new UserError("That video is too long or too big (30 minutes and 50 MB maximum).");
         }
         const audio = await fs.promises.readFile(path.join(dir, file));
+        if (audio.length > MAX_AUDIO_BYTES) {
+            throw new UserError(`That audio is too big (50 MB maximum).${lowerQuality(quality, SONG_QUALITIES)}`);
+        }
         const title = shorten(stdout.trim().split("\n").pop() || "", 100);
         await sock.sendMessage(msg.key.remoteJid, { audio, mimetype: "audio/mpeg" }, { quoted: msg });
         onSent?.();
@@ -1735,8 +1780,8 @@ const COMMANDS = {
 };
 
 const PICKERS = {
-    song: command(withTyping((sock, msg, ctx) => sendSong(sock, msg, ctx.target, ctx.onSent), "recording"), "I could not download that. Please try again later."),
-    video: command(withTyping((sock, msg, ctx) => sendVideo(sock, msg, ctx.target, ctx.onSent)), "I could not download that. Please try again later.")
+    song: command(withTyping((sock, msg, ctx) => sendSong(sock, msg, ctx.target, ctx.onSent, ctx.quality), "recording"), "I could not download that. Please try again later."),
+    video: command(withTyping((sock, msg, ctx) => sendVideo(sock, msg, ctx.target, ctx.onSent, undefined, ctx.quality)), "I could not download that. Please try again later.")
 };
 
 async function handlePick(sock, msg, ctx) {
@@ -1782,7 +1827,7 @@ async function handlePick(sock, msg, ctx) {
         if (!await downloadsAllowed(sock, msg, ctx)) {
             return true;
         }
-        await PICKERS[saved.kind](sock, msg, { ...ctx, text: `!${saved.kind} ${answer}`, target: `https://www.youtube.com/watch?v=${video.id}`, onSent: () => { sent = true; } });
+        await PICKERS[saved.kind](sock, msg, { ...ctx, text: `!${saved.kind} ${answer}`, target: `https://www.youtube.com/watch?v=${video.id}`, quality: saved.quality, onSent: () => { sent = true; } });
     } finally {
         saved.working = false;
         if (sent && pending.get(key) === saved) {
@@ -1805,4 +1850,4 @@ async function handleCommand(sock, msg, ctx) {
     return (await COMMANDS[name](sock, msg, ctx)) !== false;
 }
 
-module.exports = { handleCommand, handlePick, search, fetchPage, webEnabled, sendEggVideo };
+module.exports = { handleCommand, handlePick, search, fetchPage, downloadImage, webEnabled, sendEggVideo };

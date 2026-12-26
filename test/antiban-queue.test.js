@@ -10,6 +10,7 @@ process.env.ANTIBAN_MAX_PER_HOUR = "10000";
 
 const test = require("node:test");
 const assert = require("node:assert");
+const fs = require("node:fs");
 const antiban = require("../antiban.js");
 
 let time = 0;
@@ -54,6 +55,44 @@ function setup(options, plus = false) {
     const sock = makeSock(options);
     antiban.init(sock);
     return sock;
+}
+
+function steppedClock() {
+    const waiting = [];
+    time = 100000;
+    antiban._test.setClock({ now: () => time, sleep: ms => new Promise(resolve => waiting.push({ at: time + ms, resolve })) });
+    return async done => {
+        let finished = false;
+        done.then(() => { finished = true; }, () => { finished = true; });
+        for (let i = 0; i < 500 && !finished; i++) {
+            await new Promise(resolve => setImmediate(resolve));
+            waiting.sort((a, b) => a.at - b.at);
+            const next = waiting.shift();
+            if (next) {
+                time = Math.max(time, next.at);
+                next.resolve();
+            }
+        }
+        return done;
+    };
+}
+
+function flakySock(t, failures) {
+    t.mock.method(fs, "writeFileSync", () => {});
+    t.mock.method(fs, "renameSync", () => {});
+    setup({}, true);
+    antiban._test.reset();
+    const flaky = makeSock();
+    flaky.tries = [];
+    flaky.sendMessage = async (jid, content) => {
+        flaky.tries.push({ jid, text: content.text, at: time });
+        if (content.text.startsWith("flaky") && failures-- > 0) {
+            throw new Error("nope");
+        }
+        return { key: { id: "x" } };
+    };
+    antiban.init(flaky);
+    return flaky;
 }
 
 for (const plus of [false, true]) {
@@ -114,6 +153,79 @@ test("a send that hangs is given up on and the queue keeps going", async () => {
     assert.ok((await stuck) instanceof Error);
     assert.ok(await after);
     assert.equal(sock.log.at(-1).content.text, "after");
+});
+
+test("the stuck send lets go of the queue early but still counts if it lands late", async () => {
+    setup();
+    let land;
+    antiban._test.reset();
+    const slow = makeSock();
+    slow.sendMessage = async (jid, content) => {
+        if (content.text === "slow") {
+            return new Promise(resolve => { land = () => resolve({ key: { id: "late" } }); });
+        }
+        slow.log.push({ jid, content, at: time });
+        return { key: { id: "x" } };
+    };
+    antiban.init(slow);
+    antiban._test.setSendTimeout(5000, 30);
+    const late = slow.sendMessage("a@g.us", { text: "slow" });
+    assert.ok(await slow.sendMessage("b@g.us", { text: "after" }));
+    assert.equal(slow.log.length, 1);
+    land();
+    assert.equal((await late).key.id, "late");
+});
+
+test("plus mode: a retry waits outside the queue, so other chats go first", async t => {
+    const sock = flakySock(t, 2);
+    const run = steppedClock();
+    await run(Promise.all([
+        sock.sendMessage("a@g.us", { text: "flaky" }),
+        sock.sendMessage("b@g.us", { text: "b" }),
+        sock.sendMessage("c@g.us", { text: "c" })
+    ]));
+    const order = sock.tries.map(entry => entry.text);
+    assert.deepEqual(order.slice(0, 2), ["flaky", "b"]);
+    assert.equal(order.filter(text => text === "flaky").length, 3);
+    for (let i = 1; i < sock.tries.length; i++) {
+        const gap = sock.tries[i].jid === sock.tries[i - 1].jid ? 1000 : 4000;
+        assert.ok(sock.tries[i].at - sock.tries[i - 1].at >= gap);
+    }
+});
+
+test("plus mode: messages in the same chat stay behind the one being retried", async t => {
+    const sock = flakySock(t, 2);
+    const run = steppedClock();
+    await run(Promise.all([
+        sock.sendMessage("a@g.us", { text: "flaky" }),
+        sock.sendMessage("a@g.us", { text: "second" }),
+        sock.sendMessage("a@g.us", { text: "third" }, { priority: "high" })
+    ]));
+    assert.deepEqual(sock.tries.map(entry => entry.text), ["flaky", "flaky", "flaky", "third", "second"]);
+});
+
+test("plus mode: it gives up after two retries and keeps the same text", async t => {
+    const sock = flakySock(t, Infinity);
+    const run = steppedClock();
+    await assert.rejects(run(sock.sendMessage("a@g.us", { text: "flaky hello." })), /nope/);
+    assert.deepEqual(sock.tries.map(entry => entry.text), ["flaky hello.", "flaky hello.", "flaky hello."]);
+    const waits = [sock.tries[1].at - sock.tries[0].at, sock.tries[2].at - sock.tries[1].at];
+    assert.ok(waits[0] >= 2600 && waits[0] <= 3400);
+    assert.ok(waits[1] >= 5800 && waits[1] <= 8200);
+});
+
+test("plus mode: a 403 while a retry waits holds the retry too", async t => {
+    const sock = flakySock(t, 1);
+    const run = steppedClock();
+    const sent = sock.sendMessage("a@g.us", { text: "flaky" });
+    const forbid = (async () => {
+        while (!sock.tries.length) {
+            await new Promise(resolve => setImmediate(resolve));
+        }
+        antiban.connectionClosed(403, "test");
+    })();
+    assert.equal(await run(Promise.all([sent, forbid]).then(([result]) => result)), undefined);
+    assert.equal(sock.tries.length, 1);
 });
 
 test("a batch of kicks is spaced out and the first one goes right away", async () => {
