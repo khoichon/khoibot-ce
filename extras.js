@@ -11,8 +11,10 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { downloadMediaMessage } = require("baileys");
 const { keepBrokenCopy } = require("./backup.js");
+const { writeBehind } = require("./writebehind.js");
 
 const { getText, reply, recentKeys } = require("./utils.js");
+const accents = require("./accent.js");
 const eggs = require("./eggs.js");
 const lockdown = require("./lockdown.js");
 const { hasSlur } = require("./moderation.js");
@@ -27,7 +29,7 @@ const ttssearch = require("./ttssearch.js");
 const { getGroupSetting, isTrusted, getTrusted, scopeOf } = require("./config.js");
 
 // schedules, bans and warnings are kept here instead of in the config doc, so the storage backends dont need to know about them.
-const STATE_FILE = path.join(__dirname, "extras-state.json");
+const STATE_FILE = process.env.EXTRAS_STATE_FILE || path.join(__dirname, "extras-state.json");
 
 
 function extraCommandsEnabled() {
@@ -122,15 +124,17 @@ function actorName(msg) {
 }
 
 // Write to a temp file first so a crash cant leave half a file behind.
-function saveState() {
+function saveNow() {
     try {
         const temp = `${STATE_FILE}.tmp`;
-        fs.writeFileSync(temp, JSON.stringify(state, null, 4), "utf8");
+        fs.writeFileSync(temp, JSON.stringify(state), "utf8");
         fs.renameSync(temp, STATE_FILE);
     } catch (error) {
         log.error("extras", "Could not save extras-state.json:", error);
     }
 }
+
+const saveState = writeBehind(saveNow);
 
 loadState();
 
@@ -185,21 +189,24 @@ function stripEmojis(text) {
 // !fact
 // ============================================================
 
-async function handleFact(sock, msg) {
+async function randomFact() {
     try {
         const data = await fetchJson("https://uselessfacts.jsph.pl/api/v2/facts/random?language=en", 6000);
-        await reply(sock, msg, `Fact: ${data.text}`);
-        return;
+        return `Fact: ${data.text}`;
     } catch {
         // fall through to the backup api
     }
 
     try {
         const data = await fetchJson("https://catfact.ninja/fact", 6000);
-        await reply(sock, msg, `Cat fact: ${data.fact}`);
+        return `Cat fact: ${data.fact}`;
     } catch {
-        await reply(sock, msg, "A fact could not be retrieved at this time. Please try again later.");
+        return null;
     }
+}
+
+async function handleFact(sock, msg) {
+    await reply(sock, msg, await randomFact() || "A fact could not be retrieved at this time. Please try again later.");
 }
 
 
@@ -461,19 +468,13 @@ async function handleTranslate(sock, msg, { text, commandPrefix }) {
 
 async function handleChineseify(sock, msg, { text, commandPrefix }) {
     let input = argsOf(text);
-    const flags = new Set();
     for (let match; (match = /(^|\s)-(ai|table)$/i.exec(input));) {
-        flags.add(match[2].toLowerCase());
         input = input.slice(0, match.index).trimEnd();
-    }
-    if (flags.size > 1) {
-        await reply(sock, msg, "Pick either -ai or -table, not both.");
-        return;
     }
 
     input = input || quotedText(msg);
     if (!input) {
-        await reply(sock, msg, `Usage: ${commandPrefix}chineseify <text> [-ai|-table]\nAlternatively, reply to a message with ${commandPrefix}chineseify.`);
+        await reply(sock, msg, `Usage: ${commandPrefix}chineseify <text>\nAlternatively, reply to a message with ${commandPrefix}chineseify.`);
         return;
     }
     if (input.length > 500) {
@@ -485,8 +486,7 @@ async function handleChineseify(sock, msg, { text, commandPrefix }) {
         return;
     }
 
-    const said = await aitools.chineseify(input, [...flags][0]);
-    await reply(sock, msg, said ?? "The AI couldn't do that one. Try again, or use -table.");
+    await reply(sock, msg, await accents.respell(input, "ch"));
 }
 
 
@@ -898,6 +898,15 @@ async function handleTts(sock, msg, { text, commandPrefix, trusted }) {
             return;
         }
         await reply(sock, msg, aitools.ttsDefaultCommand(setDefault[1], `${commandPrefix}tts setdefault`));
+        return;
+    }
+    const [action, name, id] = (args || "").split(/\s+/);
+    if (/^(add|remove)voice$/i.test(action)) {
+        if (!trusted) {
+            await reply(sock, msg, "You aren't trusted.");
+            return;
+        }
+        await reply(sock, msg, /^add/i.test(action) ? aitools.addVoiceCommand(name, id, commandPrefix) : aitools.removeVoiceCommand(name, commandPrefix));
         return;
     }
     if (!args && !quoted) {
@@ -3440,4 +3449,4 @@ async function handleCommand(sock, msg, ctx) {
     return true;
 }
 
-module.exports = { init, handleCommand, captionText, wantsAnimatedSticker, extraCommandsEnabled, isBanned, isUserMuted, parseBanTime, describeDuration, curseDeleted, curseSettings, spamSettings, spamCheck, isForceBanned, forceBanCommand, addMember, isBlacklisted, blacklistCommand };
+module.exports = { init, handleCommand, randomFact, shipScore, toStickerBuffer, wrapText, escapeXml, captionText, wantsAnimatedSticker, extraCommandsEnabled, isBanned, isUserMuted, parseBanTime, describeDuration, curseDeleted, curseSettings, spamSettings, spamCheck, isForceBanned, forceBanCommand, addMember, isBlacklisted, blacklistCommand };
