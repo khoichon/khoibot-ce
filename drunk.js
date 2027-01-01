@@ -96,4 +96,23 @@ function drunkify(text, rng = Math.random) {
         .join("\n");
 }
 
-module.exports = { drunkify };
+function uwu(text) {
+    return text
+        .replace(/[rl]/g, "w")
+        .replace(/[RL]/g, "W")
+        .replace(/n([aeiou])/g, "ny$1")
+        .replace(/N([aeiou])/g, "Ny$1")
+        .replace(/N([AEIOU])/g, "NY$1")
+        .replace(/ove\b/g, "uv");
+}
+
+const KEEP_FROM_UWU = /@\d|:\/\/|\w\.\w|!\w|_purr_/i;
+
+function uwuify(text) {
+    return String(text)
+        .split("\n")
+        .map((line) => (/^\s*`?!\w/.test(line) ? line : line.replace(/\S+/g, (word) => (KEEP_FROM_UWU.test(word) ? word : uwu(word)))))
+        .join("\n");
+}
+
+module.exports = { drunkify, uwu, uwuify };

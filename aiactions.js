@@ -1,14 +1,16 @@
-const { CATEGORIES, DETAILS, MOD_SETTINGS } = require("./help.js");
+const { CATEGORIES, DETAILS, modSettings } = require("./help.js");
 const { reply } = require("./utils.js");
 const { log, describeGroup } = require("./logging.js");
 
-const NEVER = new Set(["special", "blacklist", "antiban", "messagedelay", "messagecooldown", "groupcooldown", "bot", "menu"]);
+const NEVER = new Set(["special", "blacklist", "antiban", "messagedelay", "messagecooldown", "groupcooldown", "bot", "menu", "cmd"]);
 const HELP_ENTRY = { name: "help", confirm: false, detail: { usage: ["help", "help <command>"], about: "Shows the help menu, or details about one command." } };
 const AI_SUBCOMMANDS = {
     imagine: { usage: "ai imagine <description>", about: "Draws a picture.", confirm: false },
     describeimage: { usage: "ai describeimage (as a reply to a picture)", about: "Says what is in a picture.", confirm: false },
     witt: { usage: "ai witt (as a reply to a picture)", about: "Reads the text in a picture.", confirm: false },
     story: { usage: "ai story <idea>", about: "Writes a short story.", confirm: false },
+    genlyrics: { usage: "ai genlyrics <prompt>", about: "Writes song lyrics.", confirm: false },
+    gencode: { usage: "ai gencode <what you want>", about: "Writes code in python or any language you name.", confirm: false },
     model: { usage: "ai model <name|default>", about: "Picks the ai model for this chat.", confirm: true },
     setpersonality: { usage: "ai setpersonality preset <name>; !ai setpersonality <description>; !ai setpersonality reset", about: "Changes how the ai talks in this chat.", confirm: true },
     forget: { usage: "ai forget", about: "Makes the ai forget this chat's conversation.", confirm: true }
@@ -16,6 +18,8 @@ const AI_SUBCOMMANDS = {
 const SUBCOMMAND_WORDS = {
     imagine: /\b(imagine|draw|drawing|picture|image|paint|generate|art|illustrat\w*|photo|sketch|render)\b/i,
     story: /\b(story|stories|tale|write|narrat\w*)\b/i,
+    genlyrics: /\b(lyrics?|songs?|rap|verses?|chorus|jingle)\b/i,
+    gencode: /\b(cod(e|es|ing)|programs?|scripts?|python|javascript|java|html|function|website|web ?page)\b/i,
     describeimage: /\b(describe|picture|image|photo|what('s| is)? (in|on))\b/i,
     witt: /\b(read|text|ocr|words|say|says)\b/i
 };
@@ -60,7 +64,7 @@ function catalog(who) {
         return `${usage}${confirm ? " (confirm)" : ""}: ${detail?.about || ""}`.trim();
     });
     if (commandList(who).some(item => item.name === "mod")) {
-        lines.push(`!mod can change these group settings: ${MOD_SETTINGS.join("; ")}`);
+        lines.push(`!mod can change these group settings: ${modSettings(who.customCommands).join("; ")}`);
     }
     for (const sub of Object.values(AI_SUBCOMMANDS)) {
         lines.push(`!${sub.usage}${sub.confirm ? " (confirm)" : ""}: ${sub.about}`);
@@ -190,7 +194,7 @@ function wantsTool(prompt) {
 }
 
 function wantsCatalog(prompt, onDesktop) {
-    return !negated(prompt) && (onDesktop || ASKS_FOR_ACTION.test(prompt || "") || coveredByCommand(prompt));
+    return !negated(prompt) && ((onDesktop && mayRun(prompt)) || ASKS_FOR_ACTION.test(prompt || "") || coveredByCommand(prompt));
 }
 
 function split(answer) {
@@ -217,13 +221,94 @@ function bareCommand(answer, prompt) {
     return { command: last, text: lines.slice(0, -1).join("\n").trim() };
 }
 
+const COMMAND_HINTS = {
+    summarise: "summar\\w*|sum (?:it |this |that )?up|recap|catch me up|missed",
+    casino: "gambl\\w*|points|balance|bet",
+    leaderboard: "leaders?|top|rank\\w*|wins",
+    rps: "rock|paper|scissors",
+    numguess: "guess\\w*",
+    anagram: "unscramble",
+    minesweeper: "mines?",
+    pass: "potato",
+    chineseify: "chinese",
+    littranslate: "pinyin|chinese",
+    tts: "voice|out loud|say|speak|read",
+    ttssearch: "voices?",
+    ts: "stickers?",
+    tscss: "stickers?",
+    edit: "crop|cut",
+    roll: "dice|die",
+    joke: "funny|laugh",
+    roast: "insult|flame",
+    compliment: "nice|praise|hype",
+    ship: "match|compatib\\w*",
+    cat: "kittens?|kitty",
+    dog: "pupp(?:y|ies)",
+    define: "defin\\w*|mean\\w*",
+    wiki: "wikipedia|look (?:\\S+ ){0,6}up|look up|search",
+    weather: "forecast|temperature|rain\\w*|hot|cold|umbrella",
+    toimage: "picture|image|photo|png",
+    togif: "gif",
+    tomp3: "mp3|audio|sound",
+    plot: "graph|draw",
+    calc: "\\d+|calculat\\w*|sum|maths?|solve|work out",
+    func: "\\d+|recursi\\w*|ackermann|fibonacci|factorial|collatz|function|calculat\\w*|maths?|solve",
+    pfp: "profile|picture|photo",
+    whoami: "who am i|my (?:id|lid|number)",
+    docs: "documentation",
+    drunkify: "drunk",
+    image: "picture|photo|pics?",
+    song: "music|play|mp3|listen|download",
+    websearch: "search|google|look (?:\\S+ ){0,6}up|look up|web|online",
+    news: "headlines|happening",
+    youtube: "yt|videos?",
+    hn: "hacker news",
+    read: "page|article|link|site",
+    tldr: "summar\\w*|page|article|link",
+    expand: "link|url",
+    redirects: "link|url",
+    screenshot: "page|site|website",
+    archive: "wayback|old|saved",
+    isup: "up|down|online|working",
+    pinghost: "ping",
+    whois: "domain|owns?|registered",
+    github: "repos?",
+    ytinfo: "youtube|video",
+    video: "download|tiktok|instagram|insta|youtube",
+    warnings: "warns?|warned",
+    unwarn: "forgive|warnings?",
+    slowmode: "slow",
+    deletelog: "deleted|edited",
+    adminlog: "promoted|demoted",
+    modlog: "log|warn\\w*|shush\\w*",
+    ban: "block|ignore",
+    unban: "unblock",
+    shush: "silence|shut|quiet|mute|talking|spamming",
+    unshush: "unmute|talk",
+    mute: "lock|quiet|silence",
+    unmute: "unlock|open",
+    automute: "mute|lock|schedule",
+    autounmute: "unmute|unlock|schedule",
+    execute: "kick\\w*|remove|get rid|boot|throw",
+    promote: "admin",
+    demote: "admin",
+    delete: "remove|clear|clean|purge",
+    mod: "settings?|turn|enable|disable|set|change|allow|block|switch",
+    help: "commands?|menu",
+    model: "switch|change|use",
+    setpersonality: "personality|act|talk|speak|pretend|be"
+};
+const EYES = new Set(["up", "down"]);
+const A_GAME = /\b(games?|play|bored)\b/i;
+const POINTS_BACK = /\b(?:do|run|send|start|play)\s+(?:it|that|this|them|one|another|so)\b/i;
+const NOT_A_REQUEST = /^\s*(?:but |so |and |ok |okay )?(?:why\b|how come\b|does\b|did\b|do (?:you|u) (?:like|love|hate|prefer|think|believe)\b|do (?!slots|rps|dns)\w*[a-rt-z]s \w)/i;
 const NEGATION = /\b(?:do\s*not|don'?t|dont|never|stop|no need to|without)\s+(!?\w+)(?:\s+(!?\w+))?/gi;
 const QUOTED = /"[^"]*"|“[^”]*”|(?<!\w)['‘](?:[^'’\n]|['’](?=\w))*['’](?!\w)/g;
 const STOP_GAME = /\bstop\s+(?:playing\s+)?((?:(?:the|this|that|our|my|a)\s+)?(?:chess|ttt|tic.?tac.?toe|connect ?(?:4|four)|wordle|word ?chain|minesweeper|crossword|hot ?potato|blackjack|hangman|math|tournament)\b)/gi;
 const CLAUSE_BREAK = /[.!?;]+(?=\s|$)|\n|,|\bbut\b|\binstead\b/i;
 const NO_COMMANDS = /\b(?:run|running|use|using|execute|trigger|do|doing)\s+(?:(?:any|a|the|bot|more)\s+)?(?:commands?|anything)\b/i;
 const FORGET = /\bforget\s+(?:(?:our|this|the)\s+(?:conversation|chat)|everything)\b/i;
-const PAYLOAD = /\b(translate|tts|ts|tscss|quote|drunkify|summari[sz]e|say|setpersonality|story|imagine|write)\b[\s\S]*/i;
+const PAYLOAD = /\b(translate|tts|ts|tscss|quote|drunkify|summari[sz]e|say|setpersonality|story|genlyrics|gencode|imagine|write)\b[\s\S]*/i;
 const OTHER_NAMES = { coin: "coin|heads or tails", roll: "roll|dice", ttt: "ttt|tic.?tac.?toe", connect4: "connect ?(?:4|four)", imagine: "imagine|draw" };
 
 function aimedAtCommand(word) {
@@ -271,12 +356,25 @@ function ruledOut(command, { wanted, banned }) {
     return mentioned.test(banned) && !mentioned.test(wanted);
 }
 
+function fits(command, wanted) {
+    const [first = "", second = ""] = command.replace(/^!+/, "").toLowerCase().split(/\s+/);
+    if (new RegExp(`(^|\\s)!${first.replace(/\W/g, "")}\\b`, "i").test(wanted)) return true;
+    if (POINTS_BACK.test(wanted) && wanted.trim().split(/\s+/).length <= 5) return true;
+    if (first === "ai" && SUBCOMMAND_WORDS[second]) return SUBCOMMAND_WORDS[second].test(wanted);
+    const name = (first === "ai" && AI_SUBCOMMANDS[second] ? second : first).replace(/\W/g, "");
+    if (EYES.has(name)) return false;
+    const games = CATEGORIES.find(category => category.name === "games").commands;
+    if (A_GAME.test(wanted) && games.some(game => game.name === name)) return true;
+    const words = [name, OTHER_NAMES[name], COMMAND_HINTS[name]].filter(Boolean).join("|");
+    return new RegExp(`\\b(?:${words})(?:s|d|ed|ing|[a-z]ed|[a-z]ing)?\\b`, "i").test(wanted);
+}
+
 function mayRun(prompt, command = "") {
     if (negated(prompt)) return false;
     const request = readRequest(prompt);
-    if (command && ruledOut(command, request)) return false;
+    if (command && (ruledOut(command, request) || !fits(command, request.wanted))) return false;
     if (/(^|\s)!\w/.test(request.wanted)) return true;
-    return asksFor(request.wanted) && !ASKING_ABOUT.test(request.wanted);
+    return asksFor(request.wanted) && !ASKING_ABOUT.test(request.wanted) && !NOT_A_REQUEST.test(request.wanted);
 }
 
 function refusal(prompt, who) {
@@ -347,7 +445,7 @@ function check(command, who, replied, said = "") {
         const wanted = SUBCOMMAND_WORDS[second.toLowerCase()];
         if (wanted && !wanted.test(said)) {
             const rest = words.slice(2).join(" ").trim();
-            return ["imagine", "story"].includes(second.toLowerCase()) && rest ? { text: `!ai ${rest}`, confirm: false } : null;
+            return ["imagine", "story", "genlyrics", "gencode"].includes(second.toLowerCase()) && rest ? { text: `!ai ${rest}`, confirm: false } : null;
         }
         const rest = words.slice(2).join(" ").trim();
         if (!rest && BARE_QUERIES.has(second.toLowerCase())) return { text: `!${text}`, confirm: false };
@@ -396,9 +494,10 @@ async function run(sock, msg, commands, prefix, known) {
             messageTimestamp: Math.floor(Date.now() / 1000),
             pushName: msg.pushName,
             fromAi: true,
-            aiDepth: (msg.aiDepth || 0) + 1
+            aiDepth: (msg.aiDepth || 0) + 1,
+            ...(msg.fromScript ? { fromScript: true, notTrusted: msg.notTrusted, notAdmin: msg.notAdmin } : {})
         };
-        log.info("ai", `Running "${text}" for ${msg.pushName || digits(msg.key.participant)} in ${describeGroup(msg.key.remoteJid)}`);
+        log.info(msg.fromScript ? "cmd" : "ai", `Running "${text}" for ${msg.pushName || digits(msg.key.participant)} in ${describeGroup(msg.key.remoteJid)}`);
         sock.ev.emit("messages.upsert", { messages: [fake], type: "notify" });
     });
 }
@@ -469,4 +568,4 @@ async function confirm(sock, msg, { chatId, text }) {
     return false;
 }
 
-module.exports = { refusal, mayRun, wantsTool, toolFor, fromTool, aiSubcommandOk, argumentsOk, toolFromText, TOOL_NOTE, catalog, wantsCatalog, coveredByCommand, split, bareCommand, plan, confirm };
+module.exports = { refusal, mayRun, wantsTool, toolFor, fromTool, aiSubcommandOk, argumentsOk, toolFromText, TOOL_NOTE, catalog, wantsCatalog, coveredByCommand, split, bareCommand, plan, run, confirm };

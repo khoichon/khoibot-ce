@@ -2,10 +2,12 @@
 // a level and a tag. Otherwise log.* prints exactly what console.* would.
 
 const util = require("node:util");
-const { rememberKey } = require("./utils.js");
+const { rememberKey, getText, findParticipant } = require("./utils.js");
 
 const MAX_MESSAGE_LENGTH = 500;
+const MAX_QUOTE_LENGTH = 200;
 const STACK_LINES = 3;
+const ADMIN_REPEAT_MS = 60 * 1000;
 
 // Group names by chat id, filled in by index.js when it reads the group.
 const groupNames = new Map();
@@ -119,12 +121,12 @@ function describeSender(msg) {
     return senderLabel(msg, optionEnabled("ENABLE_SHOW_PH"));
 }
 
-function describeGroup(chatId) {
+function describeGroup(chatId, kind = "GRP") {
     if (!chatId?.endsWith("@g.us")) {
         return chatId?.endsWith("@newsletter") ? "<CHANNEL>" : "<DM>";
     }
     const name = groupNames.get(chatId) || chatId;
-    return optionEnabled("ENABLE_SHOW_GRP") ? `<GRP: ${name}>` : "<GRP>";
+    return optionEnabled("ENABLE_SHOW_GRP") ? `<${kind}: ${name}>` : `<${kind}>`;
 }
 
 // whatsapp sends a mention as @ plus the raw id, so in the log it shows up as @123456789012345.
@@ -170,7 +172,7 @@ function tidyMentions(text, msg) {
 function withName(label, msg) {
     return msg.pushName && optionEnabled("ENABLE_SHOW_NAME") ? `${label} (${msg.pushName})` : label;
 }
-function mediaLabel(message) {
+function unwrapMessage(message) {
     let inner = message;
     for (let depth = 0; depth < 3 && inner; depth++) {
         const next = inner.ephemeralMessage?.message
@@ -182,6 +184,11 @@ function mediaLabel(message) {
         }
         inner = next;
     }
+    return inner;
+}
+
+function mediaLabel(message) {
+    const inner = unwrapMessage(message);
     if (!inner) {
         return null;
     }
@@ -203,6 +210,26 @@ function mediaLabel(message) {
     return null;
 }
 
+function quoteTag(msg) {
+    const info = Object.values(unwrapMessage(msg.message) || {}).find(part => part?.contextInfo?.quotedMessage)?.contextInfo;
+    if (!info) {
+        return null;
+    }
+    const quoted = { key: { participant: info.participant, remoteJid: info.remoteJid }, pushName: nameFor(info.participant) };
+    const sender = withName(senderLabel(quoted, optionEnabled("ENABLE_SHOW_PH")), quoted);
+    if (!optionEnabled("ENABLE_SHOW_MESSAGE")) {
+        return `<RE: ${info.stanzaId} ${sender}>`;
+    }
+    const message = unwrapMessage(info.quotedMessage);
+    const caption = message.imageMessage?.caption || message.videoMessage?.caption;
+    let shown = getText(message) ?? ([mediaLabel(message), caption].filter(Boolean).join(" ") || "[message]");
+    shown = String(shown).replace(/\r?\n/g, "\\n").replace(/>/g, "›");
+    if (shown.length > MAX_QUOTE_LENGTH) {
+        shown = `${shown.slice(0, MAX_QUOTE_LENGTH)}…`;
+    }
+    return `<RE: ${info.stanzaId} ${sender}: ${shown}>`;
+}
+
 // The line for an incoming message.
 function summarizeMessage({ msg, text, color = false }) {
     const chatId = msg.key.remoteJid;
@@ -218,6 +245,11 @@ function summarizeMessage({ msg, text, color = false }) {
         parts.push(paint(optionEnabled("ENABLE_SHOW_GRP") ? `<GRP: ${name}>` : "<GRP>", groupColor, color));
     } else {
         parts.push(paint(chatId?.endsWith("@newsletter") ? "<CHANNEL>" : "<DM>", groupColor, color));
+    }
+
+    const quote = quoteTag(msg);
+    if (quote) {
+        parts.push(paint(quote, groupColor, color));
     }
 
     if (optionEnabled("ENABLE_SHOW_MESSAGE")) {
@@ -341,7 +373,7 @@ function describeContent(content) {
 }
 
 // the line for something the bot sent, tucked under the command it answers
-function formatReply(content, color = useColor("stdout")) {
+function formatReply(content, jid, color = useColor("stdout")) {
     const text = describeContent(content);
     if (text === null) {
         return null;
@@ -350,7 +382,7 @@ function formatReply(content, color = useColor("stdout")) {
     if (shown.length > MAX_MESSAGE_LENGTH) {
         shown = `${shown.slice(0, MAX_MESSAGE_LENGTH)}…`;
     }
-    return REPLY_INDENT + paint(`${REPLY_ARROW} ${shown}`, colorFor("LOG_COLOR_REPLY", "green"), color);
+    return REPLY_INDENT + paint(`${REPLY_ARROW} ${describeGroup(jid)} ${shown}`, colorFor("LOG_COLOR_REPLY", "green"), color);
 }
 
 // logs everything the bot sends. run it before antiban.init so the line shows up
@@ -365,7 +397,7 @@ function watchReplies(sock) {
         }
         try {
             if (betterLoggingEnabled() && optionEnabled("ENABLE_SHOW_MESSAGE")) {
-                const line = formatReply(content);
+                const line = formatReply(content, jid);
                 if (line) {
                     console.log(line);
                 }
@@ -375,6 +407,100 @@ function watchReplies(sock) {
         }
         return sent;
     };
+}
+
+const adminChanges = new Map();
+
+function adminIds(person, members) {
+    const ids = [person.id, person.phoneNumber, person.lid].filter(Boolean);
+    const member = findParticipant(members, ids);
+    return [...ids, member?.id, member?.phoneNumber, member?.lid].filter(Boolean);
+}
+
+function adminName(ids) {
+    const name = optionEnabled("ENABLE_SHOW_NAME") ? ids.map(nameFor).find(Boolean) : null;
+    const phone = optionEnabled("ENABLE_SHOW_PH") ? ids.find(id => id.endsWith("@s.whatsapp.net")) : null;
+    return name || (phone ? `+${idNumber(phone)}` : "someone");
+}
+
+function isRepeatedChange(chatId, ids, action, date) {
+    const key = `${chatId}|${idNumber(ids.find(id => id.endsWith("@lid")) || ids[0])}`;
+    const last = adminChanges.get(key);
+    adminChanges.delete(key);
+    adminChanges.set(key, { action, date });
+    if (adminChanges.size > 200) {
+        adminChanges.delete(adminChanges.keys().next().value);
+    }
+    return last?.action === action && date - last.date < ADMIN_REPEAT_MS;
+}
+
+function describeAdminChange({ author, person, action, community }) {
+    const role = community ? "community admin" : "admin";
+    return action === "promote" ? `${author} made ${person} ${role}` : `${author} removed ${person} as ${role}`;
+}
+
+function formatAdminChange(chatId, change, color = useColor("stdout")) {
+    return [
+        paint(timestamp(change.date), colorFor("LOG_COLOR_TIME", "dim"), color),
+        paint("[admin]", colorFor("LOG_COLOR_TAG", "cyan"), color),
+        paint(describeGroup(chatId, change.community ? "COMMUNITY" : "GRP"), colorFor("LOG_COLOR_GROUP", "teal"), color),
+        describeAdminChange(change)
+    ].join(" ");
+}
+
+async function logAdminChange(sock, { id, author, authorPn, participants, action, community }, date, onChange) {
+    const group = await sock.groupMetadata(id).catch(() => null);
+    const parent = group?.isCommunityAnnounce ? group.linkedParent : null;
+    const chatId = parent || id;
+    const members = group?.participants || [];
+    rememberGroupName(chatId, group?.subject);
+
+    for (const participant of participants) {
+        const ids = adminIds(participant, members);
+        if (!ids.length || isRepeatedChange(chatId, ids, action, date)) {
+            continue;
+        }
+        const change = {
+            community: Boolean(community || parent || group?.isCommunity),
+            author: adminName(adminIds({ id: author, phoneNumber: authorPn }, members)),
+            person: adminName(ids),
+            action,
+            date
+        };
+        console.log(formatAdminChange(chatId, change));
+        onChange(chatId, change);
+    }
+}
+
+function watchAdmins(sock, onChange = () => { }) {
+    let queue = Promise.resolve();
+    const add = change => {
+        const date = new Date();
+        queue = queue.then(() => logAdminChange(sock, change, date, onChange)).catch(error => {
+            log.warn("group", "Could not log an admin change:", error.message);
+        });
+    };
+
+    sock.ev.on("group-participants.update", (update) => {
+        if (update.action === "promote" || update.action === "demote") {
+            add(update);
+        }
+    });
+
+    for (const action of ["promote", "demote"]) {
+        sock.ws.on(`CB:notification,,linked_group_${action}`, ({ attrs, content }) => {
+            const [change] = content;
+            const people = Array.isArray(change.content) ? change.content.filter(node => node.tag === "participant") : [];
+            add({
+                id: change.attrs.jid || attrs.from,
+                author: attrs.participant,
+                authorPn: attrs.participant_pn,
+                participants: people.map(person => ({ id: person.attrs.jid, phoneNumber: person.attrs.phone_number, lid: person.attrs.lid })),
+                action,
+                community: true
+            });
+        });
+    }
 }
 
 const log = {
@@ -396,5 +522,8 @@ module.exports = {
     describeGroup,
     formatLine,
     watchReplies,
+    watchAdmins,
+    describeAdminChange,
+    timestamp,
     log
 };

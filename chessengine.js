@@ -1,7 +1,5 @@
 // the bot's side of chess. findMove() is what the game code calls.
-// the search runs in a worker thread so a long think doesnt freeze the whole bot,
-// and if STOCKFISH_PATH is set in .env it asks stockfish instead and only falls
-// back to the built in search when stockfish fails.
+// the search runs in a worker thread so a long think doesnt freeze the whole bot
 
 const { Worker, isMainThread, parentPort, workerData } = require("node:worker_threads");
 const { spawn } = require("node:child_process");
@@ -10,7 +8,7 @@ const { Chess } = require("chess.js");
 // depth is how many half moves ahead it looks, ms is the most time it may spend,
 // slack means it can pick a move that is a bit worse than the best one so easy is actually easy
 const LEVELS = {
-    easy: { depth: 1, ms: 500, slack: 150, skill: 1, moveTime: 200 },
+    easy: { depth: 1, ms: 500, slack: 150, randomChance: 0.25, missesCaptures: true },
     medium: { depth: 2, ms: 2000, slack: 15, skill: 8, moveTime: 600 },
     hard: { depth: 3, ms: 5000, slack: 0, skill: 16, moveTime: 1500 }
 };
@@ -83,7 +81,7 @@ function search(state, depth, alpha, beta, ply) {
         return 0;
     }
     if (depth <= 0) {
-        return quiet(state, alpha, beta, 0);
+        return state.missesCaptures ? evaluate(chess) : quiet(state, alpha, beta, 0);
     }
     for (const move of orderMoves(chess.moves({ verbose: true }))) {
         chess.move(move);
@@ -136,8 +134,12 @@ function searchMove(fen, levelName) {
     if (rootMoves.length === 0) {
         return null;
     }
+    if (Math.random() < level.randomChance) {
+        const move = rootMoves[Math.floor(Math.random() * rootMoves.length)];
+        return move.from + move.to + (move.promotion || "");
+    }
 
-    const state = { chess, deadline: Date.now() + level.ms };
+    const state = { chess, deadline: Date.now() + level.ms, missesCaptures: level.missesCaptures };
     let scored = rootMoves.map(move => ({ move, score: 0 }));
 
     // look one move deeper each time, so if time runs out there is still a result from the last full pass
@@ -243,7 +245,7 @@ function searchInWorker(fen, levelName) {
 }
 
 async function findMove(fen, levelName) {
-    if (process.env.STOCKFISH_PATH) {
+    if (process.env.STOCKFISH_PATH && levelName !== "easy") {
         try {
             return await askStockfish(fen, levelName);
         } catch (error) {

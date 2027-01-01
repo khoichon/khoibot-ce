@@ -426,6 +426,18 @@ function setGroupSetting(
 }
 
 
+function replaceEverywhere(setting, from, to) {
+
+    for (const settings of Object.values(getConfig().groupSettings)) {
+        if (settings?.[setting] === from) {
+            settings[setting] = to;
+        }
+    }
+
+    store.markDirty({ immediate: true });
+}
+
+
 // ============================================================
 // Exports
 // ============================================================
@@ -455,6 +467,7 @@ module.exports = {
     scopeOf,
     setCommunity,
     setLocalSetting,
+    replaceEverywhere,
     isLocalOnly,
 
     // Persistence

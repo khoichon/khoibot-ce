@@ -302,3 +302,102 @@ test("one person's balance can be reset on its own", async () => {
     assert.equal(casino.balance(GROUP, HANK), 1200);
     assert.equal(casino.resetPlayer("999999@s.whatsapp.net"), null);
 });
+
+test("removepts takes points and never goes below 0", async () => {
+    casino.setStartPoints(1000);
+    const sock = makeSock();
+    const IVAN = "1212@s.whatsapp.net";
+    const tagged = { extendedTextMessage: { contextInfo: { mentionedJid: [IVAN] } } };
+    const replied = { extendedTextMessage: { contextInfo: { participant: IVAN, quotedMessage: { conversation: "hi" } } } };
+    const call = (text, message, extra) => casino.COMMANDS["!casino"](sock, { key: { remoteJid: GROUP }, message }, { chatId: GROUP, senderJid: ALICE, text, isGroup: true, commandPrefix: "!", ...extra });
+    assert.equal(casino.balance(GROUP, IVAN), 1000);
+
+    await call("!casino removepts @1212 300", tagged, {});
+    assert.match(sock.sent.at(-1), /Only group admins/);
+    for (const [text, message] of [["!casino removepts 300"], ["!casino removepts @1212", tagged], ["!casino removepts @1212 0", tagged], ["!casino removepts @1212 1000001", tagged], ["!casino removepts @1212 -5", tagged]]) {
+        await call(text, message, { trusted: true });
+        assert.match(sock.sent.at(-1), /^Usage: !casino removepts/);
+    }
+    assert.equal(casino.balance(GROUP, IVAN), 1000);
+
+    await call("!casino removepts @1212 300", tagged, { groupAdmin: true });
+    assert.match(sock.sent.at(-1), /took 300 points from @1212\. /);
+    assert.equal(casino.balance(GROUP, IVAN), 700);
+    await call("!casino removepts 5000", replied, { trusted: true });
+    assert.match(sock.sent.at(-1), /took 700 points from @1212, that's all they had/);
+    assert.equal(casino.balance(GROUP, IVAN), 0);
+    await call("!casino removepts 5", replied, { trusted: true });
+    assert.match(sock.sent.at(-1), /doesn't have any points/);
+
+    const gained = await casino.award(sock, GROUP, IVAN, "decrypt");
+    await call(`!casino removepts ${gained}`, replied, { trusted: true });
+    assert.equal(casino.balance(GROUP, IVAN), 0);
+    await call("!casino weekly");
+    assert.match(sock.sent.at(-1), new RegExp(`@1212\\D+${gained}\\b`));
+});
+
+test("resetpts resets one person and is only for trusted users", async () => {
+    casino.setStartPoints(1000);
+    const sock = makeSock();
+    const JUDY = "1313@s.whatsapp.net";
+    const KEN = "1414@s.whatsapp.net";
+    const tagged = { extendedTextMessage: { contextInfo: { mentionedJid: [JUDY] } } };
+    const replied = { extendedTextMessage: { contextInfo: { participant: JUDY, quotedMessage: { conversation: "hi" } } } };
+    const call = (who, text, message, extra) => casino.COMMANDS["!casino"](sock, { key: { remoteJid: GROUP }, message }, { chatId: GROUP, senderJid: who, text, isGroup: true, commandPrefix: "!", ...extra });
+    await call(KEN, "!casino loan 200");
+
+    for (const message of [tagged, replied]) {
+        await call(JUDY, "!casino loan 500");
+        await call(JUDY, "!casino save 300 1d");
+        await call(JUDY, "!casino invest buy AAPL 100");
+        assert.equal(casino.balance(GROUP, JUDY), 1100);
+        await call(ALICE, "!casino resetpts", message, { groupAdmin: true });
+        assert.match(sock.sent.at(-1), /Only trusted users/);
+        await call(ALICE, "!casino resetpts", undefined, { trusted: true });
+        assert.match(sock.sent.at(-1), /^Usage: !casino resetpts/);
+        assert.equal(casino.balance(GROUP, JUDY), 1100);
+
+        await call(ALICE, "!casino resetpts", message, { trusted: true });
+        assert.match(sock.sent.at(-1), /^Reset @1313's casino balance to 1,000 points/);
+        assert.equal(casino.balance(GROUP, JUDY), 1000);
+        await call(JUDY, "!casino loan");
+        assert.match(sock.sent.at(-1), /don't have a loan/);
+        await call(JUDY, "!casino save");
+        assert.match(sock.sent.at(-1), /no savings/);
+        await call(JUDY, "!casino invest sell AAPL all");
+        assert.match(sock.sent.at(-1), /don't own any AAPL/);
+    }
+    assert.equal(casino.balance(GROUP, KEN), 1200);
+
+    await call(ALICE, "!casino resetpts @1515", { extendedTextMessage: { contextInfo: { mentionedJid: ["1515@s.whatsapp.net"] } } }, { trusted: true });
+    assert.match(sock.sent.at(-1), /doesn't have a casino balance/);
+});
+
+test("resetcasinobal only does everyone, and only after a plain confirm", () => {
+    casino.setStartPoints(1000);
+    casino.resetBalances();
+    casino.setStartPoints(400);
+    const plain = { message: { conversation: "x" } };
+    const mention = { mentionedJid: [BOB] };
+    const quote = { participant: BOB, quotedMessage: { conversation: "hi" } };
+    const refused = [
+        [{ message: { extendedTextMessage: { contextInfo: mention } } }, ["@222"]],
+        [{ message: { extendedTextMessage: { contextInfo: mention } } }, ["confirm", "@222"]],
+        [{ message: { extendedTextMessage: { contextInfo: quote } } }, []],
+        [{ message: { extendedTextMessage: { contextInfo: quote } } }, ["confirm"]],
+        [{ message: { imageMessage: { contextInfo: quote } } }, ["confirm"]],
+        [{ message: { ephemeralMessage: { message: { extendedTextMessage: { contextInfo: quote } } } } }, ["confirm"]],
+        [plain, ["6591234567"]],
+        [plain, ["confirm", "6591234567"]]
+    ];
+    for (const [msg, args] of refused) {
+        assert.match(casino.resetAllCommand(msg, args), /!casino resetpts @user/);
+    }
+    assert.match(casino.resetAllCommand(plain, []), /Send !special resetcasinobal confirm/);
+    assert.equal(casino.balance(GROUP, ALICE), 1000);
+    assert.equal(casino.balance(GROUP, BOB), 1000);
+
+    assert.match(casino.resetAllCommand({ message: { extendedTextMessage: { contextInfo: { expiration: 86400 } } } }, ["Confirm"]), /^Reset \d+ casino balances to 400 points/);
+    assert.equal(casino.balance(GROUP, ALICE), 400);
+    assert.equal(casino.balance(GROUP, BOB), 400);
+});

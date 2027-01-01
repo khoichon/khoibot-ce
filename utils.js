@@ -45,10 +45,16 @@ function recentKeys(chatId, count) {
     return (keysByChat.get(chatId) || []).slice(-count);
 }
 
+function findParticipant(participants, ids) {
+    const known = ids.filter(Boolean);
+    return participants.find(member => [member.id, member.lid, member.phoneNumber, member.jid].some(id => known.includes(id)));
+}
+
 module.exports = {
     getText,
     reply,
     replyTemporary,
     rememberKey,
-    recentKeys
+    recentKeys,
+    findParticipant
 };
