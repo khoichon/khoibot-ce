@@ -5,6 +5,7 @@ const os = require("node:os");
 const path = require("node:path");
 
 process.env.ENABLE_EXTRA_COMMANDS = "1";
+process.env.EXTRAS_STATE_FILE = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "extras-")), "state.json");
 process.env.LOCKDOWN_STATE_FILE = path.join(os.tmpdir(), `khoibot-lockdown-test-${process.pid}.json`);
 
 const doc = { version: 1, trusted: [], enabledGroups: [], groupSettings: {} };
@@ -65,7 +66,7 @@ function setup(t, settings = {}) {
         return sent;
     };
     const muted = person => extras.isUserMuted(chatId, [person.id]);
-    return { chatId, group, run, flood, muted };
+    return { chatId, sock, sent, group, run, flood, muted };
 }
 
 test("unshush says who it could not find", async t => {
@@ -140,4 +141,82 @@ test("a lockdown that starts during the antispam lookup gives the cooldown back"
     assert.equal(muted(ANN), false);
     await flood();
     assert.equal(muted(ANN), true);
+});
+
+test("shushed spammers get kicked once enough of their messages wait", async t => {
+    const cases = [
+        ["kicked at the limit", { limit: 3 }, true],
+        ["off by default", { limit: 0 }, false],
+        ["not enough waiting", { limit: 5 }, false],
+        ["admins", { limit: 3, ann: { admin: "admin" } }, false],
+        ["trusted people", { limit: 3, trusted: true }, false],
+        ["the bot isn't admin", { limit: 3, bot: { admin: null } }, false],
+        ["lockdown", { limit: 3, locked: true }, false],
+        ["unshushed in the meantime", { limit: 3, unshushed: true }, false]
+    ];
+    for (const [name, { limit, ann, bot, trusted, locked, unshushed }, kicks] of cases) {
+        const { chatId, sock, sent, group, run } = setup(t, { kickshushspammers: limit });
+        await run("!shush 6581111111 loud");
+        group.participants = [{ ...BOT, ...bot }, { ...ANN, ...ann }, BEN];
+        doc.trusted = trusted ? [ANN.phoneNumber] : [];
+        if (unshushed) {
+            await run("!unshush 6581111111");
+        }
+        lockdown._test.setActive(Boolean(locked));
+        const removed = [];
+        const waiting = [];
+        const say = sock.sendMessage;
+        sock.groupParticipantsUpdate = async (jid, people, action) => {
+            removed.push([jid, action, ...people]);
+            return people.map(() => ({ status: "200" }));
+        };
+        sock.sendMessage = (jid, content) => new Promise(resolve => waiting.push(() => resolve(content)));
+        sent.length = 0;
+        const flood = Array.from({ length: 4 }, (_, i) => extras.deleteShushed(sock, { key: { remoteJid: chatId, participant: ANN.id, id: String(i) } }));
+        await new Promise(resolve => setImmediate(resolve));
+        waiting.forEach(done => done());
+        await Promise.all(flood);
+        sock.sendMessage = say;
+        doc.trusted = [];
+        lockdown._test.setActive(false);
+        assert.deepEqual(removed, kicks ? [[chatId, "remove", ANN.id]] : [], name);
+        assert.equal(sent.length, 0, name);
+        if (kicks) {
+            assert.match(await run("!modlog 6581111111"), /spamming while shushed/);
+        }
+    }
+});
+
+test("shushed messages that get deleted in time never add up", async t => {
+    const { chatId, sock, run } = setup(t, { kickshushspammers: 2 });
+    await run("!shush 6581111111 loud");
+    sock.groupParticipantsUpdate = () => assert.fail("kicked");
+    for (let i = 0; i < 5; i++) {
+        await extras.deleteShushed(sock, { key: { remoteJid: chatId, participant: ANN.id, id: String(i) } });
+    }
+});
+
+test("stopping deletions ends a !delete that's halfway", async t => {
+    const antiban = require("../antiban.js");
+    const { rememberKey } = require("../utils.js");
+    const { chatId, sock, sent, run } = setup(t);
+    for (let i = 0; i < 5; i++) {
+        rememberKey(chatId, { remoteJid: chatId, participant: ANN.id, id: String(i) });
+    }
+    const say = sock.sendMessage;
+    sock.sendMessage = async (jid, content) => {
+        const result = await say(jid, content);
+        if (content.delete && sent.length === 2) {
+            antiban.stopDeletions();
+        }
+        return result;
+    };
+    await run("!delete 5");
+    assert.equal(sent.filter(content => content.delete).length, 2);
+});
+
+test("kickshushspammers loads the way it was saved", () => {
+    const { normalizeGroupSettings } = require("../storage/normalize.js");
+    const load = value => normalizeGroupSettings({ kickshushspammers: value }).settings.kickshushspammers;
+    assert.deepEqual([undefined, 0, 1, 2, 10, 100, 101, "10"].map(load), [0, 0, 0, 2, 10, 100, 0, 0]);
 });

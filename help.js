@@ -23,6 +23,7 @@ const CATEGORIES = [
         level: "all",
         commands: [
             { name: "casino", level: "all" },
+            { name: "leaderboard", level: "all" },
             { name: "blackjack", level: "all" },
             { name: "slots", level: "all" },
             { name: "chess", level: "all" },
@@ -78,6 +79,7 @@ const CATEGORIES = [
             { name: "plot", level: "all" },
             { name: "calc", level: "all" },
             { name: "func", level: "all" },
+            { name: "cmd", level: "all" },
             { name: "pfp", level: "all" },
             { name: "whoami", level: "all" },
             { name: "docs", level: "all" },
@@ -126,6 +128,7 @@ const CATEGORIES = [
             { name: "warn", level: "admin" },
             { name: "slowmode", level: "admin" },
             { name: "deletelog", level: "admin" },
+            { name: "adminlog", level: "admin" },
             { name: "modlog", level: "admin" },
             { name: "warnings", level: "admin" },
             { name: "unwarn", level: "admin" },
@@ -148,6 +151,7 @@ const CATEGORIES = [
         name: "trusted",
         level: "trusted",
         commands: [
+            { name: "enable", level: "trusted" },
             { name: "special", level: "trusted" },
             { name: "blacklist", level: "trusted" },
             { name: "antiban", level: "trusted" },
@@ -164,8 +168,8 @@ const CATEGORIES = [
 // buildHelp adds whatever prefix the bot is using. a command with no entry here just says which category it's in
 const DETAILS = {
     ai: {
-        about: "Chats with the AI. It follows the group's conversation, and can also draw pictures and write short stories. If web search is on for the bot, the start of your question may be sent to its search server.",
-        usage: ["ai <prompt>", "ai witt (reply to a picture)", "ai <prompt> -voice [uk, es, fr, ja...] [-local]", "ai imagine <description>", "ai story <idea>", "ai setpersonality preset <name>"],
+        about: "Chats with the AI. It follows the group's conversation, and can also draw pictures and write short stories, song lyrics and code. If web search is on for the bot, the start of your question may be sent to its search server.",
+        usage: ["ai <prompt>", "ai witt (reply to a picture)", "ai <prompt> -voice [uk, es, fr, ja...] [-local]", "ai imagine <description>", "ai story <idea>", "ai genlyrics <prompt>", "ai gencode <what you want>", "ai model [name]", "ai setpersonality preset <name>"],
     },
     summarise: {
         about: "Summarises some text, a message you reply to, or the last few messages in the group.",
@@ -173,7 +177,11 @@ const DETAILS = {
     },
     casino: {
         about: "Points, ranks and gambling. Everyone has one balance across the whole bot. Game wins and a daily claim earn points, and your points decide your rank from Bronze up to Legend. A moderator turns points on with pointsenabled and gambling with gambleenabled.",
-        usage: ["casino", "casino rank [@user]", "casino top", "casino weekly", "casino daily", "casino gamble <amount>", "casino duel @user <amount>", "casino duel accept", "casino give @user <amount>", "casino givepts @user <amount>", "casino givepts <amount> (as a reply)", "casino loan [amount]", "casino repay <amount|all>", "casino invest", "casino invest price <ticker>", "casino invest buy <ticker> <points>", "casino invest sell <ticker> <points|all>", "casino save [points] [time]", "casino withdraw <number>"],
+        usage: ["casino", "casino rank [@user]", "casino top", "casino weekly", "casino daily", "casino gamble <amount>", "casino duel @user <amount>", "casino duel accept", "casino give @user <amount>", "casino givepts @user <amount>", "casino givepts <amount> (as a reply)", "casino removepts @user <amount>", "casino removepts <amount> (as a reply)", "casino resetpts @user", "casino resetpts (as a reply)", "casino loan [amount]", "casino repay <amount|all>", "casino invest", "casino invest price <ticker>", "casino invest buy <ticker> <points>", "casino invest sell <ticker> <points|all>", "casino save [points] [time]", "casino withdraw <number>"],
+    },
+    leaderboard: {
+        about: "Who's won the most games, out of the people in this group. Wins count from every group the bot is in. Add a game to see just that one, or weekly for this week only. In a DM it shows your own wins. !top does the same thing.",
+        usage: ["leaderboard", "leaderboard <game>", "leaderboard weekly", "leaderboard <game> weekly"],
     },
     blackjack: {
         about: "A round of blackjack against the bot. Reply hit or stand. Needs casino games turned on in the group. With points turned on you can bet points.",
@@ -248,8 +256,8 @@ const DETAILS = {
         usage: ["translate <language> <text>", "translate <language> (as a reply to a message)"],
     },
     chineseify: {
-        about: "Writes your text in Chinese characters that sound like it. The AI does it, and a built in sound table takes over if the AI fails. Add -ai or -table at the end to pick one yourself.",
-        usage: ["chineseify <text> [-ai|-table]", "chineseify (as a reply to a message)"],
+        about: "Writes your text in Chinese characters that sound like it, using a built in sound table.",
+        usage: ["chineseify <text>", "chineseify (as a reply to a message)"],
     },
     littranslate: {
         about: "Turns Chinese characters into pinyin with tone marks.",
@@ -257,7 +265,7 @@ const DETAILS = {
     },
     tts: {
         about: "Reads text out loud as a voice note with Fish Audio. Pick an accent or language first if you want, otherwise it works out the language itself. Add -local at the end to use the voice on the bot's machine instead, or -nolocal to use Fish Audio when the default has been set to local.",
-        usage: ["tts [accent, language or voice id] <text> [-local|-nolocal]", "tts listaccents (shows every accent and voice number you can use)", "tts setdefault <local|nolocal> (trusted only, picks which voices are used when you give no flag)", "tts ja <english text> (english said with a japanese accent, the english is turned into katakana first)", "tts hi <english text> (english said with an indian accent, it is respelled in devanagari first. works the same for ko ch ru ar te ta ml kn gu mr)", "tts es <english text> -translate (the same for es fr de it pt nl id tr vi, these need -translate because they use the normal alphabet)", "tts hi <text> -asis (reads the text as it is with the local piper voice)", "tts (as a reply to a message)"],
+        usage: ["tts [accent, language or voice id] <text> [-local|-nolocal]", "tts google <text> (uses the Google Translate voice, this one can't go with -local)", "tts listaccents (shows every accent and voice number you can use)", "tts setdefault <local|nolocal> (trusted only, picks which voices are used when you give no flag)", "tts addvoice <name> <fish voice id> (trusted only, saves a Fish Audio voice so tts <name> works everywhere. add the same name again and it becomes name2, name3 and so on)", "tts removevoice <name> (trusted only, removes a voice you added, like bob or bob2)", "tts ja <english text> (english said with a japanese accent, the english is turned into katakana first)", "tts hi <english text> (english said with an indian accent, it is respelled in devanagari first. works the same for ko ch ru ar te ta ml kn gu mr)", "tts es <english text> -translate (the same for es fr de it pt nl id tr vi, these need -translate because they use the normal alphabet)", "tts hi <text> -asis (reads the text as it is with the local piper voice)", "tts (as a reply to a message)"],
     },
     ttssearch: {
         about: "Searches Fish Audio for voices. Reply with a number to get the voice id, then use it with !tts.",
@@ -334,6 +342,10 @@ const DETAILS = {
     func: {
         about: "Defines functions and works them out with exact whole numbers, so recursion like fibonacci works, and ack(m, n) gives the Ackermann function straight away. Put the definitions first and what to work out last, split with ;. It gives up if the answer needs too many steps or gets too big.",
         usage: ["func <definitions>; <expression>"],
+    },
+    cmd: {
+        about: "Makes your own commands and keyword replies for this group in a small language that looks like python. !cmd help shows you how to start, and !cmd pack add examples gives you a bunch to look at. Put the script on the lines under !cmd add, or say what you want with !cmd gen and the AI writes it for you while the pc is on, or tells you if it's something scripts can't do. Reply save to the script it sends back to keep it, or change it first with !cmd gen redo. !cmd aichange does the same for a command that's already here. cmd name: makes !name, on \"word\": goes off when someone says that word, even in look-alike letters, on \"word\" contains: also goes off when it's inside another word, and every \"2h\": or at \"21:00\": goes off by itself. on join:, on leave:, on vote: and on mention: go off when those things happen, and on ping admin: goes off when someone tags a group admin (trusted, member and all work too, or a few of them with commas). Scripts can have their own games, shops, money and levels, ask the AI, make stickers and memes, and set reminders. They can only message you privately if you turn it on with !cmd dms on. Anyone can add or edit them, but only admins or whoever made one can delete it. Admins can also pick who gets to use one with !cmd access, change how long !name commands and keywords wait in the group with !cmd cooldown or wipe them all with !cmd clear. A pack is a bunch of commands you can add in one go. Anyone can make one out of their own commands with !cmd pack make, which gives you a token to share, and admins can add or remove them. !cmd bundle does the same thing as !cmd pack. Put -community at the end of !cmd add, !cmd gen, !cmd import or !cmd pack add to share it with every group in the community. Community admins can also use !cmd copy to give every other group in the community its own copy of a command, or of all of them. It's off until a trusted user turns it on for the whole bot, and after that a moderator can make it admin only with !mod customcommandsenabled false, which covers the whole community if the group shares its settings.",
+        usage: ["cmd help [topic or function]", "cmd docs", "cmd add <name> [-community] (script on the next lines)", "cmd gen <name> <what it should do> [-community]", "cmd gen redo <what to change>", "cmd aichange <name> <what to change>", "cmd edit <name> (new script on the next lines)", "cmd del <name>", "cmd clear", "cmd access <name> [everyone|admins|tag <tag>]", "cmd cooldown [<!name commands> <keyword replies>|reset] (in seconds)", "cmd list", "cmd source <name>", "cmd test <name> [message] (tries it without sending or saving anything)", "cmd export <name>", "cmd import <token> [new name] [-community]", "cmd copy <name|all>", "cmd packs", "cmd pack add <name or token> [-community]", "cmd pack remove <name>", "cmd pack make <name> <command> [more commands]", "cmd dms [on|off]"],
     },
     whoami: {
         about: "Shows your phone number, your LID and the group ID.",
@@ -472,8 +484,8 @@ const DETAILS = {
         usage: ["flight <flight number>"],
     },
     song: {
-        about: "Sends a song as an mp3 (30 minutes and 50 MB max). Give it some words and it lists 5 youtube matches, then just reply with a number from 1 to 5 (no command) or cancel, or give it a youtube, instagram or tiktok link. A mod can turn it off with !mod downloadsenabled.",
-        usage: ["song <youtube, instagram or tiktok link, or search>"],
+        about: "Sends a song as an mp3 (30 minutes and 50 MB max). Give it some words and it lists 5 youtube matches, then just reply with a number from 1 to 5 (no command) or cancel, or give it a youtube, instagram or tiktok link. Add a number like -192 at the end to pick the quality in kbps. A mod can turn it off with !mod downloadsenabled.",
+        usage: ["song <youtube, instagram or tiktok link, or search> [-64|-96|-128|-160|-192|-256|-320]"],
     },
     warn: {
         about: "Gives someone a warning.",
@@ -543,9 +555,13 @@ const DETAILS = {
         about: "Changes the settings for this group.",
         usage: ["mod <setting> <value>"],
     },
+    enable: {
+        about: "Turns the bot on in a group. To get it into a new one: 1. Add the bot's number to the group yourself, same as adding anyone else. 2. Get a trusted user to send !enable in that group, it ignores everyone who isn't trusted until then. If you can't add it yourself, a trusted user can send !special join <invite link> to do step 1 for you.",
+        usage: ["enable", "enable <group name|id>", "disable", "disable <group name|id>"],
+    },
     special: {
-        about: "Trusted extras, like adding someone to the group or force banning a number.",
-        usage: ["special addmember <number>", "special forceban <add|remove|list> [number]", "special sendmessage <group id|name> <message>", "special resetaimodel [model]"],
+        about: "Trusted extras, like adding someone to the group, force banning a number or stopping every deletion that's still waiting.",
+        usage: ["special addmember <number>", "special forceban <add|remove|list> [number]", "special sendmessage <group id|name> <message>", "special stopdeletions", "special resetaimodel [model]"],
     },
     blacklist: {
         about: "Trusted only. Each group has its own blacklist, and a number on it gets kicked as soon as they join that group (the bot has to be admin). Run it in the group you mean.",
@@ -580,8 +596,8 @@ const DETAILS = {
         usage: ["ytinfo <youtube link>"],
     },
     video: {
-        about: "Sends a youtube, instagram or tiktok video as an mp4 (10 minutes and 40 MB max, and youtube videos are 480p at most). Give it a link, or some words and it lists 5 matches, then just reply with a number from 1 to 5 (no command) or cancel. A mod can turn it off with !mod downloadsenabled.",
-        usage: ["video <youtube, instagram or tiktok link, or search>"],
+        about: "Sends a youtube, instagram or tiktok video as an mp4 (10 minutes and 40 MB max, and youtube videos are 480p unless you add a quality like -720 at the end). Give it a link, or some words and it lists 5 matches, then just reply with a number from 1 to 5 (no command) or cancel. A mod can turn it off with !mod downloadsenabled.",
+        usage: ["video <youtube, instagram or tiktok link, or search> [-144|-240|-360|-480|-720|-1080]"],
     },
     toimage: {
         about: "Turns a sticker into a normal picture.",
@@ -602,6 +618,10 @@ const DETAILS = {
     deletelog: {
         about: "Shows the last messages people deleted or edited in this group, with the original text. It only remembers what happened since the bot last started.",
         usage: ["deletelog", "deletelog <1-25>"],
+    },
+    adminlog: {
+        about: "Shows who was made admin or removed as admin in this group lately, and who did it. If the group is in a community, changes to the community's admins are in there too.",
+        usage: ["adminlog", "adminlog <1-25>"],
     },
     hangman: {
         about: "Guess the word one letter at a time. Six wrong guesses and you lose.",
@@ -631,6 +651,10 @@ function canSee(level, { trusted, groupAdmin }) {
 
 function visibleCategories(who) {
     return CATEGORIES.filter((category) => canSee(category.level, who));
+}
+
+function categoryOf(name, who) {
+    return visibleCategories(who).find((item) => item.commands.some((command) => command.name === name && canSee(command.level, who)));
 }
 
 function categoryList(who, prefix) {
@@ -694,7 +718,7 @@ function buildHelp(argument, who, prefix = "!") {
     if (!category) {
         // people type !help ttt or !help messagecool, so look for a command before giving up
         const query = wanted.startsWith(prefix) ? wanted.slice(prefix.length) : wanted;
-        const owner = visibleCategories(who).find((item) => item.commands.some((command) => command.name === query && canSee(command.level, who)));
+        const owner = categoryOf(query, who);
         if (owner) {
             return commandDetails(query, prefix) || `${prefix}${query} is in the *${owner.name}* category, use ${prefix}help ${owner.name} to see the rest.`;
         }
@@ -717,7 +741,7 @@ function buildHelp(argument, who, prefix = "!") {
 const MOD_SETTINGS = [
     "test - Check whether the bot is a group admin",
     "antibadword <true|false>",
-    "antibadwordnosay <true|false>",
+    "antibadwordsay <true|false>",
     "antibadwordreport <true|false>",
     "badwordlog <silent|info|debug>",
     "badwordthreshold <0.5-0.99|default> (trusted only)",
@@ -730,6 +754,7 @@ const MOD_SETTINGS = [
     "pointsenabled <true|false>",
     "gambleenabled <true|false>",
     "hotpotatoenabled <true|false>",
+    "customcommandsenabled <true|false>",
     "downloadsenabled <true|false>",
     "trustedonly <true|false>",
     "aienabled <true|false>",
@@ -738,9 +763,11 @@ const MOD_SETTINGS = [
     "spammessages <2-50|default>",
     "spamseconds <2-120|default>",
     "spamcounts <all|messages|stickers|media>",
+    "kickshushspammers <on|off|2-100>",
     "raidmode <on|off>",
     "disablelinking <true|false>",
-    "disablelinkingnosay <true|false>",
+    "disablelinkingsay <true|false>",
+    "linkaction <delete|notify|shush|ban|kick> [duration]",
     "linkblocklist <add|remove|clear> <domain>",
     "linkwhitelist <add|remove|clear> <domain>",
     "linkexempt <true|false>",
@@ -757,4 +784,8 @@ const MOD_SETTINGS = [
     "menudeletetime <0|15-60>",
 ];
 
-module.exports = { buildHelp, CATEGORIES, DETAILS, MOD_SETTINGS };
+function modSettings(customCommands) {
+    return MOD_SETTINGS.filter(line => customCommands || !line.startsWith("customcommandsenabled"));
+}
+
+module.exports = { buildHelp, categoryOf, CATEGORIES, DETAILS, modSettings };

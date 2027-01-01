@@ -14,6 +14,7 @@ console.info = (...args) => {
 const {
     default: makeWASocket,
     useMultiFileAuthState,
+    makeCacheableSignalKeyStore,
     DisconnectReason,
     fetchLatestWaWebVersion,
     normalizeMessageContent
@@ -21,11 +22,13 @@ const {
 
 const qrcode = require("qrcode-terminal");
 
-const { getText, reply, replyTemporary, rememberKey } = require("./utils.js");
+const { getText, reply, replyTemporary, rememberKey, findParticipant } = require("./utils.js");
 
 const aitools = require("./aitools.js");
 const chatlog = require("./chatlog.js");
 const editdecrypt = require("./editdecrypt.js");
+const { makeDeviceCache } = require("./devicecache.js");
+const { makeKeyCache } = require("./keycache.js");
 const aiactions = require("./aiactions.js");
 const { closeStore } = require("./storage");
 const helpmenuegg = require("./helpmenuegg.js");
@@ -63,37 +66,42 @@ const casino = require("./casino.js");
 const tools = require("./tools.js");
 const slowmode = require("./slowmode.js");
 const deletelog = require("./deletelog.js");
+const adminlog = require("./adminlog.js");
 const func = require("./func.js");
+const customcommands = require("./customcommands.js");
 const antiban = require("./antiban.js");
 const lockdown = require("./lockdown.js");
 const help = require("./help.js");
 const logging = require("./logging.js");
 const { log } = logging;
 
-const { isToxic, hasSlur } = require("./moderation.js");
+const { isToxic, hasSlur, hasPorn } = require("./moderation.js");
 
 const ENV_BADWORD_THRESHOLD = Number(process.env.BADWORD_THRESHOLD);
 const MOD_RENAMES = {
+    antibadwordnosay: "antibadword",
+    disablelinkingnosay: "disablelinking",
     toggleai: "aienabled",
     warntoggle: "warnenabled",
     downloadmedia: "downloadsenabled",
     welcomemsgenabled: "welcomeenabled",
     edgypreset: "edgypresetenabled",
     drunkmode: "drunkmodeenabled",
+    customcommands: "customcommandsenabled",
     helpmenutoggle: "helpmenuenabled",
     forcehelpmenutoggle: "forcehelpmenuenabled"
 };
 
 const MOD_TOGGLES = new Set([
-    "antibadword", "antibadwordnosay", "antibadwordreport", "welcomeenabled", "gamesenabled", "casinoenabled", "pointsenabled", "gambleenabled",
+    "antibadword", "antibadwordsay", "antibadwordreport", "welcomeenabled", "gamesenabled", "casinoenabled", "pointsenabled", "gambleenabled",
     "hotpotatoenabled", "downloadsenabled", "trustedonly", "helpmenuenabled", "aienabled", "antispam",
-    "disablelinking", "disablelinkingnosay", "linkexempt", "warnenabled", "warntrusted", "edgypresetenabled",
-    "drunkmodeenabled", "communitywide"
+    "disablelinking", "disablelinkingsay", "linkexempt", "warnenabled", "warntrusted", "edgypresetenabled",
+    "drunkmodeenabled", "customcommandsenabled", "communitywide"
 ]);
 
 const MOD_KEYS = {
-    antibadword: ["antibadword"],
-    antibadwordnosay: ["antibadwordnosay"],
+    antibadword: ["antibadwordnosay"],
+    antibadwordsay: ["antibadword"],
     antibadwordreport: ["antibadwordreport"],
     badwordlog: ["badwordlog"],
     badwordthreshold: ["badwordthreshold"],
@@ -112,12 +120,14 @@ const MOD_KEYS = {
     spammessages: ["spammessages"],
     spamseconds: ["spamseconds"],
     spamcounts: ["spamcounts"],
+    kickshushspammers: ["kickshushspammers"],
     raidmode: ["raidmode"],
-    disablelinking: ["disablelinking"],
-    disablelinkingnosay: ["disablelinkingnosay"],
+    disablelinking: ["disablelinkingnosay"],
+    disablelinkingsay: ["disablelinking"],
     linkblocklist: ["linkblocklist"],
     linkwhitelist: ["linkwhitelist"],
     linkexempt: ["linkexempt"],
+    linkaction: ["linkaction", "linkduration"],
     warnenabled: ["warntoggle"],
     warntrusted: ["warntrusted"],
     warnlimit: ["warnlimit"],
@@ -127,6 +137,7 @@ const MOD_KEYS = {
     warncursestime: ["warncursestime"],
     edgypresetenabled: ["edgypreset"],
     drunkmodeenabled: ["drunkmode"],
+    customcommandsenabled: ["customcommands"],
     gametimer: ["gametimer"],
     helpmenuenabled: ["enablehelpmenu"],
     menudeletetime: ["menudeletetime"]
@@ -134,6 +145,28 @@ const MOD_KEYS = {
 
 function modNameOf(key) {
     return Object.keys(MOD_KEYS).find(name => MOD_KEYS[name].includes(key)) || key;
+}
+
+const SAY_PAIRS = {
+    antibadword: "antibadwordsay",
+    antibadwordsay: "antibadword",
+    disablelinking: "disablelinkingsay",
+    disablelinkingsay: "disablelinking"
+};
+
+function modValue(chatId, name) {
+    return getGroupSetting(chatId, MOD_KEYS[name][0]);
+}
+
+function sayPairNote(chatId, name, enabled) {
+    const other = SAY_PAIRS[name];
+    if (!modValue(chatId, other)) {
+        return "";
+    }
+    if (!enabled) {
+        return `. ${other} is still on though, so turn that off too if you want it to stop.`;
+    }
+    return name.endsWith("say") ? ` ${other} is on too, so the bot stays quiet until you turn that off.` : "";
 }
 
 const COMMUNITY_CHECK_MS = 10 * 60 * 1000;
@@ -164,7 +197,16 @@ const TOGGLE_WORDS = {
 
 function modSetting(raw) {
     const lowered = String(raw || "").toLowerCase();
-    return MOD_RENAMES[lowered] || lowered;
+    const name = MOD_RENAMES[lowered] || lowered;
+    if (name === "customcommandsenabled" && !customcommands.onEverywhere()) {
+        return "";
+    }
+    return name;
+}
+
+function localNames(chatId) {
+    const names = getGroupSettings(chatId).localsettings.map(modNameOf);
+    return [...new Set(names)].filter(name => modSetting(name)).join(", ") || "none";
 }
 
 async function pickGroup(sock, msg, { text, command, isGroup, chatId }) {
@@ -233,7 +275,7 @@ const commandPrefix = devMode ? "t!" : "!";
 const KNOWN_COMMANDS = new Set([
     "archive", "delete", "dns", "expand", "flight", "gif", "github", "hn", "image", "ip", "isup", "news", "pinghost", "pokemon", "qr", "read", "reddit", "redirects", "screenshot", "song", "tldr", "youtube",
     "video", "ytinfo", "tscss", "hangman", "slowmode", "togif", "toimage", "tomp3", "trivia",
-    "ai", "anagram", "animsticker", "antiban", "lockdown", "casino", "automute", "autounmute", "ban", "blackjack", "blacklist", "bot", "cat", "chess", "chineseify", "calc", "coin", "compliment", "connect4", "credits", "crossword", "decrypt", "define", "deletelog", "docs", "dog", "down", "drunkify", "edit", "execute", "fact", "func", "groupcooldown", "help", "hotpotato", "joke", "littranslate", "math", "meme", "menu", "messagecooldown", "messagedelay", "minesweeper", "mod", "modlog", "mute", "shush", "numguess", "pass", "pfp", "plane", "plot", "quote", "roast", "roll", "rps", "scp", "ship", "slots", "special", "sticker", "summarise", "tournament", "translate", "tts", "ttssearch", "ts", "ttt", "unban", "unmute", "unshush", "unwarn", "up", "warn", "weather", "websearch", "whoami", "wiki", "wordchain", "wordle", "warnings",
+    "adminlog", "ai", "anagram", "animsticker", "antiban", "lockdown", "casino", "automute", "autounmute", "ban", "blackjack", "blacklist", "bot", "cat", "chess", "chineseify", "calc", "cmd", "coin", "compliment", "connect4", "credits", "crossword", "decrypt", "define", "deletelog", "docs", "dog", "down", "drunkify", "edit", "execute", "fact", "func", "groupcooldown", "help", "hotpotato", "joke", "leaderboard", "littranslate", "math", "meme", "menu", "messagecooldown", "messagedelay", "minesweeper", "mod", "modlog", "mute", "shush", "numguess", "pass", "pfp", "plane", "plot", "quote", "roast", "roll", "rps", "scp", "ship", "slots", "special", "sticker", "summarise", "top", "tournament", "translate", "tts", "ttssearch", "ts", "ttt", "unban", "unmute", "unshush", "unwarn", "up", "warn", "weather", "websearch", "whoami", "wiki", "wordchain", "wordle", "warnings",
     "promote", "demote", "blame", "hello", "rm", "sudo", "thank", "thanks"
 ]);
 
@@ -371,16 +413,7 @@ async function isGroupAdmin(sock, msg) {
 
         logging.rememberGroupName(chatId, metadata.subject);
 
-        const senderPN = msg.key.participant;
-        const senderLID = msg.key.participantAlt;
-
-        const participant = metadata.participants.find(
-            participant =>
-                participant.id === senderPN ||
-                participant.id === senderLID ||
-                participant.jid === senderPN ||
-                participant.jid === senderLID
-        );
+        const participant = findParticipant(metadata.participants, [msg.key.participant, msg.key.participantAlt]);
 
         if (!participant) {
             return false;
@@ -407,6 +440,8 @@ async function isGroupAdmin(sock, msg) {
 // ============================================================
 // Start socket
 // ============================================================
+
+const keyCache = makeKeyCache();
 
 const startSock = async () => {
 
@@ -435,8 +470,9 @@ const startSock = async () => {
 
     const sock = makeWASocket({
         ...(baileysLogger ? { logger: baileysLogger } : {}),
-        auth: state,
+        auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, baileysLogger, keyCache) },
         ...(latest.isLatest ? { version: latest.version } : {}),
+        userDevicesCache: makeDeviceCache(),
         cachedGroupMetadata: async (jid) => {
             const entry = groupMetadataCache.get(jid);
             if (entry && Date.now() - entry.time < GROUP_CACHE_TTL_MS) {
@@ -475,29 +511,45 @@ const startSock = async () => {
     });
 
     const fetchGroupMetadata = sock.groupMetadata.bind(sock);
+    const groupMetadataLookups = new Map();
     sock.groupMetadata = async (jid) => {
         const entry = groupMetadataCache.get(jid);
         if (entry && Date.now() - entry.time < GROUP_CACHE_TTL_MS) {
             return entry.metadata;
         }
-        const metadata = await fetchGroupMetadata(jid);
-        groupMetadataCache.set(jid, { metadata, time: Date.now() });
-        return metadata;
+        let lookup = groupMetadataLookups.get(jid);
+        if (!lookup) {
+            lookup = fetchGroupMetadata(jid).then(metadata => {
+                if (groupMetadataLookups.get(jid) === lookup) {
+                    groupMetadataCache.set(jid, { metadata, time: Date.now() });
+                }
+                return metadata;
+            }).finally(() => {
+                if (groupMetadataLookups.get(jid) === lookup) {
+                    groupMetadataLookups.delete(jid);
+                }
+            });
+            groupMetadataLookups.set(jid, lookup);
+        }
+        return lookup;
     };
 
     // Drop a group from the cache whenever it changes.
     sock.ev.on("groups.update", (updates) => {
         for (const update of updates) {
             groupMetadataCache.delete(update.id);
+            groupMetadataLookups.delete(update.id);
         }
     });
     sock.ev.on("group-participants.update", ({ id }) => {
         groupMetadataCache.delete(id);
+        groupMetadataLookups.delete(id);
     });
 
     // log what the bot sends back, so the console shows each reply under its command.
     // this has to run before antiban.init so the line shows up when the message really goes out.
     logging.watchReplies(sock);
+    logging.watchAdmins(sock, adminlog.record);
 
     const sendPlain = sock.sendMessage.bind(sock);
     sock.sendMessage = (jid, content, ...rest) => {
@@ -517,6 +569,7 @@ const startSock = async () => {
     // Both only do anything when their env flag is set.
     antiban.init(sock);
     extras.init(sock);
+    customcommands.init(sock);
 
 
     // ========================================================
@@ -916,6 +969,10 @@ const startSock = async () => {
                 action
             } = update;
 
+            if (action === "remove") {
+                customcommands.membersChanged(sock, groupId, "leave", participants);
+            }
+
             if (action !== "add") {
                 return;
             }
@@ -923,6 +980,8 @@ const startSock = async () => {
             if (!isGroupEnabled(groupId)) {
                 return;
             }
+
+            customcommands.sawJoin(groupId, participants);
 
             const newcomers = [];
             const blacklisted = [];
@@ -951,6 +1010,8 @@ const startSock = async () => {
             if (!newcomers.length) {
                 return;
             }
+
+            customcommands.membersChanged(sock, groupId, "join", newcomers);
 
             const welcomeMsgEnabled =
                 getGroupSetting(
@@ -1201,11 +1262,12 @@ const startSock = async () => {
                 !(await isGroupAdmin(sock, msg)) &&
                 await isBotAdmin(msg.key.remoteJid)
             ) {
-                await sock.sendMessage(msg.key.remoteJid, { delete: msg.key });
+                extras.deleteShushed(sock, msg);
             }
 
             logging.rememberName(msg);
             const mediaTag = logging.mediaLabel(msg.message);
+            customcommands.sawMessage(sock, msg, Boolean(receivedText || mediaTag), ids => extras.isBanned(msg.key.remoteJid, ids) || extras.isForceBanned(ids));
 
             if (msg.key.remoteJid.endsWith("@g.us")) {
                 deletelog.remember(msg, [mediaTag, receivedText].filter(Boolean).join(" "));
@@ -1220,6 +1282,39 @@ const startSock = async () => {
             ) {
                 const botIsAdmin = await isBotAdmin(slurChatId);
                 log.info("mod", `Slur: ${botIsAdmin ? "deleted" : "not deleted (bot is not an admin)"} a message from ${msg.pushName || msg.key.participant}`);
+                if (botIsAdmin) {
+                    await sock.sendMessage(slurChatId, { delete: msg.key });
+                    if (extras.extraCommandsEnabled()) {
+                        try {
+                            await extras.curseDeleted(sock, msg, { chatId: slurChatId, senderJid: msg.key.participant || msg.key.participantAlt || slurChatId });
+                        } catch (error) {
+                            log.error("mod", "Could not give the curse warning:", error);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            const caption = getText(msg.message) ? "" : writtenIn(msg.message);
+            if (
+                slurChatId.endsWith("@g.us") &&
+                (getGroupSetting(slurChatId, "antibadword") || getGroupSetting(slurChatId, "antibadwordnosay")) &&
+                isGroupEnabled(slurChatId) &&
+                !isKnownCommand(caption) &&
+                hasPorn(caption)
+            ) {
+                const botIsAdmin = await isBotAdmin(slurChatId);
+                log.info("mod", `Porn word in a caption or poll: ${botIsAdmin ? "deleted" : "not deleted (bot is not an admin)"} a message from ${msg.pushName || msg.key.participant}`);
+                if (!getGroupSetting(slurChatId, "antibadwordnosay")) {
+                    let note = (botIsAdmin ? "This message was deleted. " : "") + "Please be nice.";
+                    if (getGroupSetting(slurChatId, "antibadwordreport")) {
+                        note += " (If you think it was a mistake please contact the group admin.)";
+                    }
+                    if (getGroupSetting(slurChatId, "badwordlog") !== "silent") {
+                        note += "\nToxicity score: 1";
+                    }
+                    await reply(sock, msg, note);
+                }
                 if (botIsAdmin) {
                     await sock.sendMessage(slurChatId, { delete: msg.key });
                     if (extras.extraCommandsEnabled()) {
@@ -1294,11 +1389,12 @@ const startSock = async () => {
 
                     // In direct messages WhatsApp does not set participant,
                     // so the sender is identified by remoteJid instead.
-                    const trusted =
+                    const trusted = !msg.notTrusted && (
                         isTrusted(senderPN) ||
                         isTrusted(senderLID) ||
                         isTrusted(senderRemoteAlt) ||
-                        isTrusted(chatId);
+                        isTrusted(chatId)
+                    );
 
                     const isGroup =
                         chatId?.endsWith("@g.us");
@@ -1313,7 +1409,7 @@ const startSock = async () => {
                     // ====================================================
 
                     const groupAdmin =
-                        isGroup
+                        isGroup && !msg.notAdmin
                             ? await isGroupAdmin(
                                 sock,
                                 msg
@@ -1365,7 +1461,7 @@ const startSock = async () => {
 
                     if (isGroup && !trusted && !groupAdmin && extras.isUserMuted(chatId, [senderPN, senderLID, senderRemoteAlt])) {
                         if (await isBotAdmin(chatId)) {
-                            await sock.sendMessage(msg.key.remoteJid, { delete: msg.key });
+                            extras.deleteShushed(sock, msg);
                         }
                         continue;
                     }
@@ -1376,6 +1472,7 @@ const startSock = async () => {
 
                     if (
                         isGroup &&
+                        !msg.fromScript &&
                         !isKnownCommand(text) &&
                         (getGroupSetting(chatId, "antibadword") ||
                             getGroupSetting(chatId, "antibadwordnosay"))
@@ -1551,12 +1648,16 @@ Toxicity score: ${result.score}`
 
                                     // no admin rights means no deleting, so just leave a note in the log
                                     if (botIsAdmin) {
-                                        await sock.sendMessage(msg.key.remoteJid, {
+                                        const gone = await sock.sendMessage(msg.key.remoteJid, {
                                             delete: msg.key
                                         });
+                                        if (gone === null) {
+                                            continue;
+                                        }
 
-                                        // the nosay version never says a word in the chat
-                                        if (!getGroupSetting(chatId, "disablelinkingnosay")) {
+                                        const quiet = getGroupSetting(chatId, "disablelinkingnosay");
+                                        const handled = !msg.fromScript && await extras.linkPosted(sock, chatId, senderJid, { isStaff: staff, quiet });
+                                        if (!handled && !quiet) {
                                             await reply(
                                                 sock,
                                                 msg,
@@ -1582,11 +1683,11 @@ Toxicity score: ${result.score}`
                     }
 
 
-                    if (isGroup && await extras.spamCheck(sock, msg, { chatId, senderJid, trusted, groupAdmin })) {
+                    if (isGroup && !msg.fromScript && await extras.spamCheck(sock, msg, { chatId, senderJid, trusted, groupAdmin })) {
                         continue;
                     }
 
-                    if (isGroup && slowmode.tooFast({ chatId, senderJid, trusted, groupAdmin })) {
+                    if (isGroup && !msg.fromScript && slowmode.tooFast({ chatId, senderJid, trusted, groupAdmin })) {
                         // no admin rights means no deleting, so the message is just ignored
                         const botIsAdmin = await isBotAdmin(chatId);
                         if (botIsAdmin) {
@@ -1638,6 +1739,10 @@ Toxicity score: ${result.score}`
                         continue;
                     }
 
+                    if (await customcommands.fire(sock, msg, { chatId, text, isGroup, trusted, groupAdmin, commandPrefix, builtIns: KNOWN_COMMANDS })) {
+                        continue;
+                    }
+
                     if (antiban.shouldIgnoreCommand({ text, trusted, senderJid, chatId, animated: /^!sticker(\s|$)/i.test(text) && extras.wantsAnimatedSticker(msg, text) })) {
                         continue;
                     }
@@ -1670,7 +1775,15 @@ Toxicity score: ${result.score}`
                         continue;
                     }
 
+                    if (await adminlog.handleCommand(sock, msg, { chatId, text, isGroup, trusted, groupAdmin, commandPrefix })) {
+                        continue;
+                    }
+
                     if (await func.handleCommand(sock, msg, { text })) {
+                        continue;
+                    }
+
+                    if (await customcommands.handleCommand(sock, msg, { chatId, text, isGroup, trusted, groupAdmin, commandPrefix, builtIns: KNOWN_COMMANDS, getCommunityGroups })) {
                         continue;
                     }
 
@@ -1780,8 +1893,19 @@ Toxicity score: ${result.score}`
                                 });
                                 continue;
                             }
+                            if (firstWord === "gencode") {
+                                await web.withTyping(aitools.handleGencode)(sock, msg, {
+                                    chatId,
+                                    argument: text.slice("!ai".length).trim().slice("gencode".length)
+                                });
+                                continue;
+                            }
                             if (firstWord === "witt") {
                                 await aitools.handleWitt(sock, msg, { chatId });
+                                continue;
+                            }
+                            if (/^!ai\s+model$/i.test(text.trim())) {
+                                await aitools.handleModels(sock, msg, { chatId, senderJid });
                                 continue;
                             }
                             const ownPicture = (await mediamod.getPicture(sock, msg, true))?.buffer;
@@ -1830,7 +1954,8 @@ Toxicity score: ${result.score}`
                                         who: botDigits.includes(idDigits(quoted.participant)) ? "you (the bot)" : `@${idDigits(quoted.participant)}`,
                                         text: String(repliedText).slice(0, 500)
                                     } : null,
-                                    catalog: isGroup && aitools.aiCanControl(msg) ? aiactions.catalog({ trusted, groupAdmin }) : "",
+                                    who: { trusted, groupAdmin },
+                                    catalog: isGroup && aitools.aiCanControl(msg) ? aiactions.catalog({ trusted, groupAdmin, customCommands: customcommands.onEverywhere() }) : "",
                                     tool: isGroup && aitools.aiCanControl(msg) ? aiactions.toolFor({ trusted, groupAdmin }) : null
                                 } : undefined;
                                 answer = await aitools.handleAi(chatId, aiPrompt, aiContext, ownPicture);
@@ -2807,11 +2932,6 @@ Toxicity score: ${result.score}`
 
                         if (args.length === 1) {
 
-                            const antibadword =
-                                getGroupSetting(
-                                    chatId,
-                                    "antibadword"
-                                );
                             const badwordlog =
                                 getGroupSetting(
                                     chatId,
@@ -2831,11 +2951,11 @@ Toxicity score: ${result.score}`
                                     "",
                                     "Community",
                                     `  communitywide: ${getGroupSetting(chatId, "communitywide")}  (true|false)${getGroupSettings(chatId).community ? "" : ", not in a community"}`,
-                                    `  local: ${getGroupSettings(chatId).localsettings.map(modNameOf).join(", ") || "none"}  (!mod local <setting> [off])`,
+                                    `  local: ${localNames(chatId)}  (!mod local <setting> [off])`,
                                     "",
                                     "AntiBadWord",
-                                    `  antibadword: ${antibadword}  (true|false)`,
-                                    `  antibadwordnosay: ${getGroupSetting(chatId, "antibadwordnosay")}  (true|false)`,
+                                    `  antibadword: ${modValue(chatId, "antibadword")}  (true|false)`,
+                                    `  antibadwordsay: ${modValue(chatId, "antibadwordsay")}  (true|false)`,
                                     `  antibadwordreport: ${getGroupSetting(chatId, "antibadwordreport")}  (true|false)`,
                                     `  badwordthreshold: ${badwordThreshold(chatId)}  (0.5-0.99, or default)`,
                                     `  badwordlog: ${badwordlog}  (silent|info|debug)`,
@@ -2856,6 +2976,11 @@ Toxicity score: ${result.score}`
                                     `  aienabled: ${getGroupSetting(chatId, "toggleai")}  (true|false)`,
                                     `  drunkmodeenabled: ${getGroupSetting(chatId, "drunkmode")}  (true|false)`,
                                     "",
+                                    ...(customcommands.onEverywhere() ? [
+                                        "Custom commands",
+                                        `  customcommandsenabled: ${customcommands.isOn(chatId)}  (true|false)`,
+                                        ""
+                                    ] : []),
                                     "Access",
                                     `  trustedonly: ${getGroupSetting(chatId, "trustedonly")}  (true|false)`,
                                     `  raidmode: ${getGroupSetting(chatId, "raidmode") ? "on" : "off"}  (on|off, slowmode, link blocking, strict antispam and trustedonly together)`,
@@ -2866,10 +2991,12 @@ Toxicity score: ${result.score}`
                                     `  spammessages: ${extras.spamSettings(chatId).count}  (2-50, or default)`,
                                     `  spamseconds: ${extras.spamSettings(chatId).seconds}  (2-120, or default)`,
                                     `  spamcounts: ${getGroupSetting(chatId, "spamcounts").join(", ")}  (all, or messages stickers media)`,
+                                    `  kickshushspammers: ${getGroupSetting(chatId, "kickshushspammers") || "off"}  (on|off, or 2-100)`,
                                     "",
                                     "Links",
-                                    `  disablelinking: ${getGroupSetting(chatId, "disablelinking")}  (true|false)`,
-                                    `  disablelinkingnosay: ${getGroupSetting(chatId, "disablelinkingnosay")}  (true|false)`,
+                                    `  disablelinking: ${modValue(chatId, "disablelinking")}  (true|false)`,
+                                    `  disablelinkingsay: ${modValue(chatId, "disablelinkingsay")}  (true|false)`,
+                                    `  linkaction: ${getGroupSetting(chatId, "linkaction")}  (delete|notify|shush [duration]|ban [duration]|kick)`,
                                     `  linkblocklist: ${(getGroupSetting(chatId, "linkblocklist") || []).join(", ") || "empty"}  (add|remove|clear <domain>)`,
                                     `  linkwhitelist: ${(getGroupSetting(chatId, "linkwhitelist") || []).join(", ") || "empty"}  (add|remove|clear <domain>)`,
                                     `  linkexempt: ${getGroupSetting(chatId, "linkexempt")}  (true|false)`,
@@ -2920,114 +3047,27 @@ Toxicity score: ${result.score}`
                         }
 
 
-                        if (
-                            setting === "antibadword"
-                        ) {
-
-                            // Show current value
+                        if (["antibadword", "antibadwordsay"].includes(setting)) {
                             if (args.length === 2) {
-
-                                const value =
-                                    getGroupSetting(
-                                        chatId,
-                                        "antibadword"
-                                    );
-
-
-                                await reply(
-                                    sock,
-                                    msg,
-                                    `antibadword is currently ${value}`
-                                );
-
-                                continue;
-                            }
-
-
-                            const value =
-                                args[2]
-                                    .toLowerCase();
-
-
-                            if (
-                                value !== "true" &&
-                                value !== "false"
-                            ) {
-
-                                await reply(
-                                    sock,
-                                    msg,
-                                    "Usage: !mod antibadword <true|false>"
-                                );
-
-                                continue;
-                            }
-
-
-                            const enabled =
-                                value === "true";
-
-
-                            setGroupSetting(
-                                chatId,
-                                "antibadword",
-                                enabled
-                            );
-
-
-                            await reply(
-                                sock,
-                                msg,
-                                `antibadword set to ${enabled}`
-                            );
-
-                            continue;
-                        }
-
-                        // ----------------------------
-                        // !mod antibadwordnosay <true|false>
-                        // same as antibadword, but the bot never says anything, it only deletes
-                        // ----------------------------
-
-                        if (setting === "antibadwordnosay") {
-
-                            // Show current value
-                            if (args.length === 2) {
-
-                                await reply(
-                                    sock,
-                                    msg,
-                                    "antibadwordnosay is currently " + getGroupSetting(chatId, "antibadwordnosay")
-                                );
-
+                                await reply(sock, msg, `${setting} is currently ${modValue(chatId, setting)}`);
                                 continue;
                             }
 
                             const value = args[2].toLowerCase();
-
-                            if (value !== "true" && value !== "false") {
-
-                                await reply(
-                                    sock,
-                                    msg,
-                                    "Usage: !mod antibadwordnosay <true|false>"
-                                );
-
+                            if (!["true", "false"].includes(value)) {
+                                await reply(sock, msg, `Usage: !mod ${setting} <true|false>`);
                                 continue;
                             }
 
                             const enabled = value === "true";
+                            setGroupSetting(chatId, MOD_KEYS[setting][0], enabled);
 
-                            setGroupSetting(chatId, "antibadwordnosay", enabled);
-
+                            const how = setting === "antibadword" ? "the bot stays quiet about it" : "the bot says so in the chat";
                             await reply(
                                 sock,
                                 msg,
-                                enabled
-                                    ? "antibadwordnosay set to true. Toxic messages get deleted and the bot stays quiet about it."
-                                    : "antibadwordnosay set to false"
+                                `${setting} set to ${enabled}${enabled ? `. Toxic messages get deleted and ${how}.` : ""}${sayPairNote(chatId, setting, enabled)}`
                             );
-
                             continue;
                         }
 
@@ -3119,14 +3159,12 @@ Toxicity score: ${result.score}`
                         }
 
                         if (setting === "local") {
-                            const own = getGroupSettings(chatId);
                             if (args.length === 2) {
-                                const names = own.localsettings.map(modNameOf);
                                 const note = communityOf(chatId) ? "" : "\nThis group does not share with a community right now, so every setting is its own anyway.";
                                 await reply(
                                     sock,
                                     msg,
-                                    `Local settings: ${names.length ? [...new Set(names)].join(", ") : "none"}.\nUse !mod local <setting> to keep a setting to this group, or !mod local <setting> off to follow the community again.${note}`
+                                    `Local settings: ${localNames(chatId)}.\nUse !mod local <setting> to keep a setting to this group, or !mod local <setting> off to follow the community again.${note}`
                                 );
                                 continue;
                             }
@@ -3255,6 +3293,29 @@ Toxicity score: ${result.score}`
                             continue;
                         }
 
+                        if (setting === "customcommandsenabled") {
+                            if (args.length === 2) {
+                                await reply(sock, msg, `customcommandsenabled is currently ${customcommands.isOn(chatId)}`);
+                                continue;
+                            }
+                            const value = args[2].toLowerCase();
+                            if (!["true", "false"].includes(value)) {
+                                await reply(sock, msg, "Usage: !mod customcommandsenabled <true|false>");
+                                continue;
+                            }
+                            setGroupSetting(chatId, "customcommands", value === "true");
+                            const isShared = communityOf(chatId) && !getGroupSettings(chatId).localsettings.includes("customcommands");
+                            const covers = isShared ? " for the whole community, apart from groups that keep their own settings" : "";
+                            await reply(
+                                sock,
+                                msg,
+                                value === "true"
+                                    ? `customcommandsenabled set to true${covers}. Anyone ${isShared ? "in those groups" : "here"} can make their own commands with !cmd now.`
+                                    : `customcommandsenabled set to false${covers}. Only group admins and trusted users can use !cmd and everything made with it ${isShared ? "there" : "here"} now, and I'll ignore anyone else who tries.${isShared ? " To only change this group, use !mod local customcommandsenabled first." : ""}`
+                            );
+                            continue;
+                        }
+
                         if (setting === "downloadsenabled") {
                             if (args.length === 2) {
                                 await reply(sock, msg, `downloadsenabled is currently ${getGroupSetting(chatId, "downloadmedia")}`);
@@ -3367,50 +3428,98 @@ Toxicity score: ${result.score}`
                             ].filter(Boolean).join("\n");
                         };
 
-                        // ----------------------------
-                        // !mod disablelinking <true|false> and !mod disablelinkingnosay <true|false>
-                        // deletes messages with links in them, linkblock.js decides what counts as a link.
-                        // the nosay one never says a word in the chat
-                        // ----------------------------
-
-                        if (["disablelinking", "disablelinkingnosay"].includes(setting.toLowerCase())) {
-                            const key = setting.toLowerCase();
-
-                            // Show current value
+                        if (["disablelinking", "disablelinkingsay"].includes(setting)) {
                             if (args.length === 2) {
-                                await reply(sock, msg, `${key} is currently ${getGroupSetting(chatId, key)}`);
+                                await reply(sock, msg, `${setting} is currently ${modValue(chatId, setting)}`);
                                 continue;
                             }
 
                             const value = args[2].toLowerCase();
                             if (!["true", "false"].includes(value)) {
-                                await reply(sock, msg, `Usage: !mod ${key} <true|false>`);
+                                await reply(sock, msg, `Usage: !mod ${setting} <true|false>`);
                                 continue;
                             }
 
-                            setGroupSetting(chatId, key, value === "true");
+                            const enabled = value === "true";
+                            setGroupSetting(chatId, MOD_KEYS[setting][0], enabled);
+                            const note = sayPairNote(chatId, setting, enabled);
 
-                            if (value === "false") {
-                                await reply(
-                                    sock,
-                                    msg,
-                                    key === "disablelinking"
-                                        ? "disablelinking set to false. Links are allowed again."
-                                        : "disablelinkingnosay set to false"
-                                );
+                            if (!enabled) {
+                                await reply(sock, msg, `${setting} set to false${note || ". Links are allowed again."}`);
                                 continue;
                             }
 
+                            const how = setting === "disablelinking" ? "the bot stays quiet about it" : "the bot says so in the chat";
                             await reply(
                                 sock,
                                 msg,
                                 [
-                                    key === "disablelinking"
-                                        ? "disablelinking set to true. Messages with links will be deleted."
-                                        : "disablelinkingnosay set to true. Messages with links get deleted and the bot stays quiet about it.",
+                                    `${setting} set to true. Messages with links get deleted and ${how}.${note}`,
                                     await describeLinkRules()
                                 ].join("\n")
                             );
+                            continue;
+                        }
+
+                        if (setting === "kickshushspammers") {
+                            const usage = "Usage: !mod kickshushspammers <on|off|2-100>\nKicks a shushed person once that many of their messages are waiting to be deleted. on means 10.";
+                            if (args.length === 2) {
+                                await reply(sock, msg, `kickshushspammers is currently ${getGroupSetting(chatId, "kickshushspammers") || "off"}\n${usage}`);
+                                continue;
+                            }
+
+                            const value = args[2].toLowerCase();
+                            const limit = value === "on" ? 10 : value === "off" ? 0 : Number(value);
+                            if (value !== "off" && (!Number.isInteger(limit) || limit < 2 || limit > 100)) {
+                                await reply(sock, msg, usage);
+                                continue;
+                            }
+
+                            setGroupSetting(chatId, "kickshushspammers", limit);
+                            await reply(
+                                sock,
+                                msg,
+                                limit
+                                    ? `kickshushspammers set to ${limit}. Shushed people get kicked once ${limit} of their messages are waiting to be deleted.`
+                                    : "kickshushspammers set to off. Shushed people only get their messages deleted."
+                            );
+                            continue;
+                        }
+
+                        if (setting === "linkaction") {
+                            const lasts = () => {
+                                const length = getGroupSetting(chatId, "linkduration");
+                                return length ? `for ${extras.describeDuration(length)}` : "with no end";
+                            };
+
+                            if (args.length === 2) {
+                                const current = getGroupSetting(chatId, "linkaction");
+                                await reply(sock, msg, `linkaction is currently ${current}${["shush", "ban"].includes(current) ? ` (the ${current} lasts ${lasts()})` : ""}`);
+                                continue;
+                            }
+
+                            const action = args[2].toLowerCase() === "mute" ? "shush" : args[2].toLowerCase();
+                            const timed = ["shush", "ban"].includes(action);
+                            const duration = args.length > 3 ? (timed ? extras.parseBanTime(args.slice(3).join("")) : null) : 0;
+                            if (!["delete", "notify", "shush", "ban", "kick"].includes(action) || duration === null) {
+                                await reply(sock, msg, "Usage: !mod linkaction <delete|notify|shush|ban|kick> [duration]\nWhat happens when a link gets deleted. delete does nothing else, notify tells them why, shush deletes everything they send, ban stops them using the bot and kick removes them from the group. A duration like 10min or 2h only goes with shush or ban, use 0 or leave it out for one with no end.");
+                                continue;
+                            }
+
+                            setGroupSetting(chatId, "linkaction", action);
+                            if (timed) {
+                                setGroupSetting(chatId, "linkduration", duration);
+                            }
+
+                            const effects = {
+                                delete: "Links get deleted and nothing else happens.",
+                                notify: "Links get deleted and the bot tells the person why.",
+                                shush: `Links get deleted and the person is shushed ${lasts()}.`,
+                                ban: `Links get deleted and the person is banned from using the bot ${lasts()}.`,
+                                kick: "Links get deleted and the person is removed from the group."
+                            };
+                            const blocking = getGroupSetting(chatId, "disablelinking") || getGroupSetting(chatId, "disablelinkingnosay");
+                            await reply(sock, msg, `linkaction set to ${action}. ${effects[action]}${blocking ? "" : " Link blocking is off though, so turn it on with !mod disablelinking true."}`);
                             continue;
                         }
 
@@ -3865,7 +3974,7 @@ Toxicity score: ${result.score}`
                             }
 
                             setGroupSetting(chatId, "badwordthreshold", value);
-                            await reply(sock, msg, `badwordthreshold set to ${value}. Messages that score ${value} or higher get deleted when antibadword is on.`);
+                            await reply(sock, msg, `badwordthreshold set to ${value}. Messages that score ${value} or higher get deleted when antibadword or antibadwordsay is on.`);
                             continue;
                         }
 
@@ -4101,7 +4210,7 @@ Toxicity score: ${result.score}`
                                 "Unknown mod setting.",
                                 "",
                                 "Available settings:",
-                                ...help.MOD_SETTINGS.filter(line => !line.startsWith("helpmenuenabled") || Math.random() < 0.3)
+                                ...help.modSettings(customcommands.onEverywhere()).filter(line => !line.startsWith("helpmenuenabled") || Math.random() < 0.3)
                             ].join("\n"),
                             getGroupSetting(chatId, "menudeletetime")
                         );
@@ -4182,15 +4291,17 @@ Toxicity score: ${result.score}`
                                     "kickfrom <group id> <number> - Remove a number from a group the bot is in",
                                     "sendmessage <group id or name> <message> - Send a message to a group the bot is in",
                                     "addmember <phone number> - Add a number to the group you run this in",
+                                    "stopdeletions - Stop deleting right away and forget every message still waiting to be deleted, in every group",
                                     "resetaimodel [model] - Put every chat back on the default ai model, or on one model",
                                     "setttsdefault <local|nolocal> - Pick whether !tts and !ai -voice use the bot's own voices or Fish Audio first, for the whole bot",
                                     "imagegen <true|false|toggle> - Turn image generation (!ai imagine) on or off for the whole bot",
                                     "aicontrol <true|false|toggle> - Let the ai run bot commands for people in groups, for the whole bot",
                                     "ailoop <true|false|toggle> - Let commands the ai runs use the ai again (up to 25 levels), needs aicontrol",
+                                    "customcommands <true|false|toggle> - Turn custom commands (!cmd) on or off in every group",
                                     "toggleeastereggs - Turn the easter eggs on or off in the group you run this in",
                                     "forceeastereggs <duration|off> - Make every easter egg fire in the group you run this in, for testing",
                                     "casinodefbal <amount> - Set how many points new casino players start with",
-                                    "resetcasinobal [@user] - Put everyone's casino balance back to the starting amount, or just one person's",
+                                    "resetcasinobal - Put everyone's casino balance back to the starting amount (!casino resetpts @user does just one person)",
                                     "casinointrestrate <percent> - Set the interest on new casino loans, added every 12 hours",
                                     "casinosaverate <percent> - Set the interest on new casino savings, added every 3 hours",
                                 ].join("\n")
@@ -4305,11 +4416,11 @@ Toxicity score: ${result.score}`
                                 // get all config values for the groups and append them to the list
                                 const groupListWithConfig = groupList.map(group => {
                                     const groupId = group.match(/\(([^)]+)\)$/)[1]; // extract the group ID from the string
-                                    // antibadword, badwordlog
-                                    const antibadword = getGroupSetting(groupId, "antibadword");
+                                    const antibadword = modValue(groupId, "antibadword");
+                                    const antibadwordsay = modValue(groupId, "antibadwordsay");
                                     const badwordlog = getGroupSetting(groupId, "badwordlog");
                                     const isEnabled = getEnabledGroups().includes(groupId);
-                                    return `${group} - antibadword: ${antibadword}, badwordlog: ${badwordlog}, enabled: ${isEnabled}`;
+                                    return `${group} - antibadword: ${antibadword}, antibadwordsay: ${antibadwordsay}, badwordlog: ${badwordlog}, enabled: ${isEnabled}`;
                                 });
                                 await reply(
                                     sock,
@@ -4576,28 +4687,7 @@ Toxicity score: ${result.score}`
                             casino.setSaveRate(rate);
                             await reply(sock, msg, `New casino savings now get ${rate}% interest every 3 hours. Savings people already have keep the rate they got.`);
                         } else if (subcommand === "resetcasinobal") {
-                            const amount = casino.startPoints().toLocaleString("en-US");
-                            const picked = msg.message?.extendedTextMessage?.contextInfo;
-                            const typedNumber = /^\+?\d{7,15}$/.test(args[2] || "") ? args[2].replace("+", "") : null;
-                            const person = picked?.mentionedJid?.[0] || (typedNumber ? `${typedNumber}@s.whatsapp.net` : null) || picked?.participant || null;
-                            if (person) {
-                                const key = casino.resetPlayer(person);
-                                if (!key) {
-                                    await reply(sock, msg, "That person doesn't have a casino balance yet.");
-                                    continue;
-                                }
-                                await sock.sendMessage(chatId, {
-                                    text: `Reset @${key.split("@")[0].split(":")[0]}'s casino balance to ${amount} points and cleared their loan, investments and savings.`,
-                                    mentions: [key]
-                                }, { quoted: msg });
-                                continue;
-                            }
-                            if ((args[2] || "").toLowerCase() !== "confirm") {
-                                await reply(sock, msg, `This puts all ${casino.playerCount()} casino balances back to ${amount} points, wipes every loan, investment and savings deposit, and clears this week's leaderboard. It can't be undone. Send !special resetcasinobal confirm to do it.`);
-                                continue;
-                            }
-                            const count = casino.resetBalances();
-                            await reply(sock, msg, `Reset ${count} casino ${count === 1 ? "balance" : "balances"} to ${amount} points.`);
+                            await reply(sock, msg, casino.resetAllCommand(msg, args.slice(2)));
                         } else if (subcommand === "toggleeastereggs") {
                             if (!isGroup) {
                                 await reply(sock, msg, "!special toggleeastereggs must be run in a group.");
@@ -4633,12 +4723,18 @@ Toxicity score: ${result.score}`
                                 `Every easter egg will fire in this group for ${extras.describeDuration(length)}. Use !special forceeastereggs off to stop early.` +
                                     (getGroupSetting(chatId, "eastereggs") === false ? " Easter eggs are turned off here though, so use !special toggleeastereggs first." : "")
                             );
+                        } else if (subcommand === "stopdeletions") {
+                            const dropped = antiban.stopDeletions();
+                            log.info("mod", `Stopped all deletions, ${dropped} were waiting`);
+                            await reply(sock, msg, `Stopped${dropped ? `, ${dropped} message${dropped === 1 ? "" : "s"} won't get deleted` : ""}. New deletions still work.`);
                         } else if (subcommand === "setttsdefault") {
                             await reply(sock, msg, aitools.ttsDefaultCommand(args[2]));
                         } else if (subcommand === "imagegen") {
                             await reply(sock, msg, aitools.imagegenCommand(args[2]));
                         } else if (subcommand === "aicontrol") {
                             await reply(sock, msg, aitools.aiControlCommand(args[2]));
+                        } else if (subcommand === "customcommands") {
+                            await reply(sock, msg, customcommands.everywhereCommand(args[2]));
                         } else if (subcommand === "ailoop") {
                             await reply(sock, msg, aitools.aiLoopCommand(args[2]));
                         } else if (subcommand === "resetaimodel") {
@@ -4802,7 +4898,7 @@ Toxicity score: ${result.score}`
                             await reply(
                                 sock,
                                 msg,
-                                "Unknown special subcommand. Available: join, leave, listgroups, debug, delete, forceban, kickfrom, sendmessage, tag"
+                                "Unknown special subcommand. Available: join, leave, listgroups, debug, delete, stopdeletions, forceban, kickfrom, sendmessage, tag"
                             );
                         }
                     }

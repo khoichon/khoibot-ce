@@ -11,9 +11,12 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { downloadMediaMessage } = require("baileys");
 const { keepBrokenCopy } = require("./backup.js");
+const { writeBehind } = require("./writebehind.js");
 
 const { getText, reply, recentKeys } = require("./utils.js");
+const accents = require("./accent.js");
 const eggs = require("./eggs.js");
+const antiban = require("./antiban.js");
 const lockdown = require("./lockdown.js");
 const { hasSlur } = require("./moderation.js");
 const { log, nameFor, mediaLabel } = require("./logging.js");
@@ -27,7 +30,7 @@ const ttssearch = require("./ttssearch.js");
 const { getGroupSetting, isTrusted, getTrusted, scopeOf } = require("./config.js");
 
 // schedules, bans and warnings are kept here instead of in the config doc, so the storage backends dont need to know about them.
-const STATE_FILE = path.join(__dirname, "extras-state.json");
+const STATE_FILE = process.env.EXTRAS_STATE_FILE || path.join(__dirname, "extras-state.json");
 
 
 function extraCommandsEnabled() {
@@ -122,15 +125,17 @@ function actorName(msg) {
 }
 
 // Write to a temp file first so a crash cant leave half a file behind.
-function saveState() {
+function saveNow() {
     try {
         const temp = `${STATE_FILE}.tmp`;
-        fs.writeFileSync(temp, JSON.stringify(state, null, 4), "utf8");
+        fs.writeFileSync(temp, JSON.stringify(state), "utf8");
         fs.renameSync(temp, STATE_FILE);
     } catch (error) {
         log.error("extras", "Could not save extras-state.json:", error);
     }
 }
+
+const saveState = writeBehind(saveNow);
 
 loadState();
 
@@ -185,21 +190,24 @@ function stripEmojis(text) {
 // !fact
 // ============================================================
 
-async function handleFact(sock, msg) {
+async function randomFact() {
     try {
         const data = await fetchJson("https://uselessfacts.jsph.pl/api/v2/facts/random?language=en", 6000);
-        await reply(sock, msg, `Fact: ${data.text}`);
-        return;
+        return `Fact: ${data.text}`;
     } catch {
         // fall through to the backup api
     }
 
     try {
         const data = await fetchJson("https://catfact.ninja/fact", 6000);
-        await reply(sock, msg, `Cat fact: ${data.fact}`);
+        return `Cat fact: ${data.fact}`;
     } catch {
-        await reply(sock, msg, "A fact could not be retrieved at this time. Please try again later.");
+        return null;
     }
+}
+
+async function handleFact(sock, msg) {
+    await reply(sock, msg, await randomFact() || "A fact could not be retrieved at this time. Please try again later.");
 }
 
 
@@ -461,19 +469,13 @@ async function handleTranslate(sock, msg, { text, commandPrefix }) {
 
 async function handleChineseify(sock, msg, { text, commandPrefix }) {
     let input = argsOf(text);
-    const flags = new Set();
     for (let match; (match = /(^|\s)-(ai|table)$/i.exec(input));) {
-        flags.add(match[2].toLowerCase());
         input = input.slice(0, match.index).trimEnd();
-    }
-    if (flags.size > 1) {
-        await reply(sock, msg, "Pick either -ai or -table, not both.");
-        return;
     }
 
     input = input || quotedText(msg);
     if (!input) {
-        await reply(sock, msg, `Usage: ${commandPrefix}chineseify <text> [-ai|-table]\nAlternatively, reply to a message with ${commandPrefix}chineseify.`);
+        await reply(sock, msg, `Usage: ${commandPrefix}chineseify <text>\nAlternatively, reply to a message with ${commandPrefix}chineseify.`);
         return;
     }
     if (input.length > 500) {
@@ -485,8 +487,7 @@ async function handleChineseify(sock, msg, { text, commandPrefix }) {
         return;
     }
 
-    const said = await aitools.chineseify(input, [...flags][0]);
-    await reply(sock, msg, said ?? "The AI couldn't do that one. Try again, or use -table.");
+    await reply(sock, msg, await accents.respell(input, "ch"));
 }
 
 
@@ -898,6 +899,15 @@ async function handleTts(sock, msg, { text, commandPrefix, trusted }) {
             return;
         }
         await reply(sock, msg, aitools.ttsDefaultCommand(setDefault[1], `${commandPrefix}tts setdefault`));
+        return;
+    }
+    const [action, name, id] = (args || "").split(/\s+/);
+    if (/^(add|remove)voice$/i.test(action)) {
+        if (!trusted) {
+            await reply(sock, msg, "You aren't trusted.");
+            return;
+        }
+        await reply(sock, msg, /^add/i.test(action) ? aitools.addVoiceCommand(name, id, commandPrefix) : aitools.removeVoiceCommand(name, commandPrefix));
         return;
     }
     if (!args && !quoted) {
@@ -2505,10 +2515,14 @@ async function handleDelete(sock, msg, { chatId, text, isGroup, trusted, groupAd
 
     let failed = 0;
     const deleted = new Map();
+    const stops = antiban.deletionStops();
     for (const key of targets) {
+        if (antiban.deletionStops() !== stops) {
+            break;
+        }
         try {
-            await sock.sendMessage(chatId, { delete: key });
-            if (!key.fromMe && key.participant) {
+            const gone = await sock.sendMessage(chatId, { delete: key });
+            if (gone !== null && !key.fromMe && key.participant) {
                 const who = userPart(key.participant);
                 deleted.set(who, (deleted.get(who) || 0) + 1);
             }
@@ -2671,6 +2685,27 @@ async function warnGuard(sock, msg, { chatId, isGroup, trusted, groupAdmin }, { 
     return true;
 }
 
+async function kickMember(sock, chatId, member, ids, note, urgent = false) {
+    const results = await sock.groupParticipantsUpdate(chatId, [member.id], "remove", urgent);
+    const status = String(results?.[0]?.status || "200");
+    if (status !== "200") {
+        throw new Error(`status ${status}`);
+    }
+    logAction(chatId, ids, "executed", null, note);
+}
+
+function banMember(chatId, member, ids, duration, note) {
+    state.bans = state.bans.filter(ban => !(ban.chatId === chatId && ban.ids.some(id => ids.includes(id))));
+    state.bans.push({ chatId, ids, until: duration ? Date.now() + duration : null, jid: member.id });
+    logAction(chatId, ids, "banned", null, note);
+}
+
+function shushMember(chatId, member, ids, duration, reason, note) {
+    state.userMutes = state.userMutes.filter(mute => !(mute.chatId === chatId && mute.ids.some(id => ids.includes(id))));
+    state.userMutes.push({ chatId, ids, jid: member.id, until: duration ? Date.now() + duration : null, reason, by: null, at: Date.now() });
+    logAction(chatId, ids, "shushed", null, note);
+}
+
 // records a warning and does whatever the group set for the limit (kick, ban or just saying so).
 // !warn and the automatic curse warnings both use this so they always behave the same
 async function giveWarning(sock, chatId, member, ids, reason, isStaff, amount = 1, by = "the bot") {
@@ -2727,13 +2762,8 @@ async function giveWarning(sock, chatId, member, ids, reason, isStaff, amount = 
 
     if (actions.includes("kick")) {
         try {
-            const results = await sock.groupParticipantsUpdate(chatId, [member.id], "remove");
-            const status = String(results?.[0]?.status || "200");
-            if (status !== "200") {
-                throw new Error(`status ${status}`);
-            }
+            await kickMember(sock, chatId, member, ids, "warning limit");
             done.push("removed from the group");
-            logAction(chatId, ids, "executed", null, "warning limit");
         } catch (error) {
             log.error("extras", "Could not remove the member after their warnings:", error);
             kickFailed = true;
@@ -2742,11 +2772,8 @@ async function giveWarning(sock, chatId, member, ids, reason, isStaff, amount = 
 
     if (actions.includes("ban")) {
         const duration = getGroupSetting(chatId, "warnbanduration");
-        // a new ban replaces an older one for the same person
-        state.bans = state.bans.filter(ban => !(ban.chatId === chatId && ban.ids.some(id => ids.includes(id))));
-        state.bans.push({ chatId, ids, until: duration ? Date.now() + duration : null, jid: member.id });
+        banMember(chatId, member, ids, duration, "warning limit");
         done.push(`banned from using the bot${duration ? ` for ${describeDuration(duration)}` : ""}`);
-        logAction(chatId, ids, "banned", null, "warning limit");
     }
 
     if (actions.includes("shush")) {
@@ -2755,10 +2782,8 @@ async function giveWarning(sock, chatId, member, ids, reason, isStaff, amount = 
             pausedNote = " I didn't shush them because lockdown is on.";
         } else if (canShush) {
             const duration = getGroupSetting(chatId, "warnbanduration");
-            state.userMutes = state.userMutes.filter(mute => !(mute.chatId === chatId && mute.ids.some(id => ids.includes(id))));
-            state.userMutes.push({ chatId, ids, jid: member.id, until: duration ? Date.now() + duration : null, reason: `Reached the warning limit (${count}/${limit})`, by: null, at: Date.now() });
+            shushMember(chatId, member, ids, duration, `Reached the warning limit (${count}/${limit})`, "warning limit");
             done.push(`shushed${duration ? ` for ${describeDuration(duration)}` : ""}`);
-            logAction(chatId, ids, "shushed", null, "warning limit");
         } else {
             muteFailed = true;
         }
@@ -2944,6 +2969,8 @@ function spamKind(msg) {
     return label.includes("sticker") ? "stickers" : "media";
 }
 
+const shushPiles = new Map();
+
 async function spamCheck(sock, msg, { chatId, senderJid, trusted, groupAdmin }) {
     if (!getGroupSetting(chatId, "antispam") && !getGroupSetting(chatId, "raidmode")) {
         return false;
@@ -2980,7 +3007,11 @@ async function spamCheck(sock, msg, { chatId, senderJid, trusted, groupAdmin }) 
 
     const botIsAdminNow = await botIsAdmin(sock, chatId);
     if (botIsAdminNow) {
+        const stops = antiban.deletionStops();
         for (const floodKey of flood) {
+            if (antiban.deletionStops() !== stops) {
+                break;
+            }
             try {
                 await sock.sendMessage(chatId, { delete: floodKey });
             } catch (error) {
@@ -3020,11 +3051,90 @@ async function spamCheck(sock, msg, { chatId, senderJid, trusted, groupAdmin }) 
 
     if (action === "shush" && botIsAdminNow) {
         const duration = getGroupSetting(chatId, "spamduration");
-        state.userMutes = state.userMutes.filter(mute => !(mute.chatId === chatId && mute.ids.some(id => ids.includes(id))));
-        state.userMutes.push({ chatId, ids, jid: member.id, until: duration ? Date.now() + duration : null, reason: "Spamming", by: null, at: Date.now() });
-        logAction(chatId, ids, "shushed", null, "spamming");
+        shushMember(chatId, member, ids, duration, "Spamming", "spamming");
         await sock.sendMessage(chatId, {
             text: `@${userPart(member.id)} has been shushed${duration ? ` for ${describeDuration(duration)}` : ""} for spamming. I'll delete their messages until then.`,
+            mentions: [member.id]
+        });
+    }
+    return true;
+}
+
+async function kickShushSpammer(sock, chatId, jid) {
+    const member = await findMember(sock, chatId, jid);
+    if (!member || member.admin || [member.id, member.lid, member.phoneNumber, member.jid].some(id => isTrusted(id)) || !(await botIsAdmin(sock, chatId))) {
+        return;
+    }
+    const ids = idsOfMember(member);
+    if (!isUserMuted(chatId, ids)) {
+        return;
+    }
+    try {
+        await kickMember(sock, chatId, member, ids, "spamming while shushed", true);
+    } catch (error) {
+        log.error("extras", "Could not remove a shushed spammer:", error);
+    }
+}
+
+function deleteShushed(sock, msg) {
+    const { remoteJid: chatId, participant } = msg.key;
+    const key = `${chatId}|${userPart(participant)}`;
+    const pile = shushPiles.get(key) || { waiting: 0, kicked: false };
+    shushPiles.set(key, pile);
+    pile.waiting++;
+    const deleting = sock.sendMessage(chatId, { delete: msg.key }).catch(error => {
+        log.error("extras", "Could not delete a shushed message:", error);
+    }).finally(() => {
+        pile.waiting--;
+        if (!pile.waiting) {
+            shushPiles.delete(key);
+        }
+    });
+
+    const limit = getGroupSetting(chatId, "kickshushspammers");
+    if (!limit || pile.waiting < limit || pile.kicked) {
+        return deleting;
+    }
+    pile.kicked = true;
+    return Promise.all([deleting, kickShushSpammer(sock, chatId, participant)]);
+}
+
+async function linkPosted(sock, chatId, senderJid, { isStaff, quiet }) {
+    const action = getGroupSetting(chatId, "linkaction");
+    if (action === "delete" || lockdown.active()) {
+        return false;
+    }
+    const member = await findMember(sock, chatId, senderJid);
+    if (!member || lockdown.active() || (action !== "notify" && (isStaff || member.admin))) {
+        return false;
+    }
+    const ids = idsOfMember(member);
+    const duration = getGroupSetting(chatId, "linkduration");
+    const lasts = duration ? ` for ${describeDuration(duration)}` : "";
+    let result = "";
+
+    if (action === "kick") {
+        try {
+            await kickMember(sock, chatId, member, ids, "posting a link");
+        } catch (error) {
+            log.error("extras", "Could not remove the member after their link:", error);
+            return false;
+        }
+        result = " and were removed from the group";
+    } else if (action === "ban") {
+        if (isBanned(chatId, ids)) {
+            return false;
+        }
+        banMember(chatId, member, ids, duration, "posting a link");
+        result = ` and banned from using the bot${lasts}`;
+    } else if (action === "shush") {
+        shushMember(chatId, member, ids, duration, "Posting a link", "posting a link");
+        result = ` and shushed${lasts}`;
+    }
+
+    if (action === "notify" || !quiet) {
+        await sock.sendMessage(chatId, {
+            text: `@${userPart(member.id)}'s message was deleted because links aren't allowed here${result}.`,
             mentions: [member.id]
         });
     }
@@ -3440,4 +3550,4 @@ async function handleCommand(sock, msg, ctx) {
     return true;
 }
 
-module.exports = { init, handleCommand, captionText, wantsAnimatedSticker, extraCommandsEnabled, isBanned, isUserMuted, parseBanTime, describeDuration, curseDeleted, curseSettings, spamSettings, spamCheck, isForceBanned, forceBanCommand, addMember, isBlacklisted, blacklistCommand };
+module.exports = { init, handleCommand, randomFact, shipScore, toStickerBuffer, wrapText, escapeXml, captionText, wantsAnimatedSticker, extraCommandsEnabled, isBanned, isUserMuted, parseBanTime, describeDuration, curseDeleted, curseSettings, spamSettings, spamCheck, deleteShushed, linkPosted, isForceBanned, forceBanCommand, addMember, isBlacklisted, blacklistCommand };

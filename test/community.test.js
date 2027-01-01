@@ -69,3 +69,23 @@ test("leaving the community goes back to the group's own values", () => {
     config.setCommunity(SECOND, null);
     assert.equal(config.scopeOf(SECOND), SECOND);
 });
+
+test("the quiet and loud delete settings load the way they were saved", () => {
+    const { normalizeGroupSettings } = require("../storage/normalize.js");
+    for (const [loud, quiet] of [["antibadword", "antibadwordnosay"], ["disablelinking", "disablelinkingnosay"]]) {
+        for (const [a, b] of [[true, false], [false, true], [true, true], [false, false]]) {
+            const { settings } = normalizeGroupSettings({ [loud]: a, [quiet]: b });
+            assert.equal(settings[loud], a);
+            assert.equal(settings[quiet], b);
+        }
+    }
+});
+
+test("the help lists the renamed !mod settings", () => {
+    const { modSettings } = require("../help.js");
+    const names = modSettings(true).map(line => line.split(" ")[0]);
+    for (const name of ["antibadword", "antibadwordsay", "disablelinking", "disablelinkingsay"]) {
+        assert.ok(names.includes(name));
+    }
+    assert.ok(!names.some(name => name.endsWith("nosay")));
+});

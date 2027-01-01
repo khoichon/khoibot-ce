@@ -96,14 +96,14 @@ function lines(chatId, count) {
     });
 }
 
-async function handleCommand(sock, msg, { chatId, text, isGroup, trusted, groupAdmin, commandPrefix }) {
+async function showLog(sock, msg, { chatId, text, isGroup, trusted, groupAdmin, commandPrefix }, { command, lines, title, empty }) {
     const [name, ...rest] = text.trim().split(/\s+/);
-    if (name.toLowerCase() !== "!deletelog") {
+    if (name.toLowerCase() !== `!${command}`) {
         return false;
     }
 
     if (!isGroup) {
-        await reply(sock, msg, "!deletelog only works in groups.");
+        await reply(sock, msg, `!${command} only works in groups.`);
         return true;
     }
     if (!trusted && !groupAdmin) {
@@ -115,7 +115,7 @@ async function handleCommand(sock, msg, { chatId, text, isGroup, trusted, groupA
     if (rest.length) {
         const wanted = /^\d+$/.test(rest[0]) ? Number(rest[0]) : NaN;
         if (!Number.isInteger(wanted) || wanted < 1 || wanted > MAX_SHOWN) {
-            await reply(sock, msg, `Usage: ${commandPrefix}deletelog [1-${MAX_SHOWN}]`);
+            await reply(sock, msg, `Usage: ${commandPrefix}${command} [1-${MAX_SHOWN}]`);
             return true;
         }
         count = wanted;
@@ -123,12 +123,21 @@ async function handleCommand(sock, msg, { chatId, text, isGroup, trusted, groupA
 
     const shown = lines(chatId, count);
     if (!shown.length) {
-        await reply(sock, msg, "Nothing has been deleted or edited since I last started.");
+        await reply(sock, msg, empty);
         return true;
     }
 
-    await reply(sock, msg, [`Last ${shown.length} deleted or edited message${shown.length === 1 ? "" : "s"}:`, "", ...shown].join("\n"));
+    await reply(sock, msg, [`Last ${shown.length} ${title}${shown.length === 1 ? "" : "s"}:`, "", ...shown].join("\n"));
     return true;
 }
 
-module.exports = { remember, recordDelete, recordEdit, isRevokeUpdate, handleCommand };
+function handleCommand(sock, msg, ctx) {
+    return showLog(sock, msg, ctx, {
+        command: "deletelog",
+        lines,
+        title: "deleted or edited message",
+        empty: "Nothing has been deleted or edited since I last started."
+    });
+}
+
+module.exports = { remember, recordDelete, recordEdit, isRevokeUpdate, showLog, handleCommand };

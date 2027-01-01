@@ -68,6 +68,9 @@ function defaultGroupSettings() {
         disablelinking: false,
         // same as disablelinking but it never says anything in the chat
         disablelinkingnosay: false,
+        linkaction: "delete",
+        linkduration: 0,
+        kickshushspammers: 0,
         // domains to block, empty means every link gets blocked. subdomains count as the main domain
         linkblocklist: [],
         // domains that are never blocked, even when the blocklist or block-everything rule would catch them
@@ -101,6 +104,7 @@ function defaultGroupSettings() {
         // !ai works in every chat until someone turns it off with !mod toggleai
         toggleai: true,
         drunkmode: false,
+        customcommands: null,
         antispam: false,
         spamaction: "warn",
         spamduration: 5 * 60 * 1000,
@@ -238,6 +242,18 @@ function normalizeGroupSettings(raw) {
     settings.disablelinkingnosay =
         coerceBoolean(raw.disablelinkingnosay, false);
 
+    settings.linkaction = ["delete", "notify", "shush", "ban", "kick"].includes(raw.linkaction) ? raw.linkaction : "delete";
+
+    settings.linkduration =
+        Number.isInteger(raw.linkduration) && raw.linkduration >= 0 && raw.linkduration <= 30 * 24 * 60 * 60 * 1000
+            ? raw.linkduration
+            : 0;
+
+    settings.kickshushspammers =
+        Number.isInteger(raw.kickshushspammers) && raw.kickshushspammers >= 2 && raw.kickshushspammers <= 100
+            ? raw.kickshushspammers
+            : 0;
+
     settings.linkexempt =
         coerceBoolean(raw.linkexempt, true);
 
@@ -298,6 +314,8 @@ function normalizeGroupSettings(raw) {
     settings.toggleai = coerceBoolean(raw.toggleai, true);
 
     settings.drunkmode = coerceBoolean(raw.drunkmode, false);
+
+    settings.customcommands = coerceBoolean(raw.customcommands, null);
 
     settings.gametimer =
         Number.isInteger(raw.gametimer) && raw.gametimer >= 10 && raw.gametimer <= 3600
